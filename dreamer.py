@@ -125,6 +125,11 @@ class Dreamer:
         self._latest: str | None = None
         self._error: str | None = None
         self._is_dreaming = False
+        # Bumped on reset. Each generation captures the current value at
+        # start; if it changed by the time the HTTP returns, the result is
+        # discarded — otherwise a reset mid-generation lets the old-keyword
+        # dream sneak in afterward.
+        self._gen_id = 0
 
         self._lock = threading.Lock()
         self._request = threading.Event()
@@ -183,6 +188,7 @@ class Dreamer:
         with self._lock:
             self._history.clear()
             self._latest = None
+            self._gen_id += 1
 
     def shutdown(self) -> None:
         self._stop.set()
@@ -202,6 +208,7 @@ class Dreamer:
                 cpu_only = self._cpu_only
                 keywords = self._keywords
                 style_hint = self._style_hint
+                my_gen_id = self._gen_id
                 # Keywords are baked into the system prompt now — much more
                 # weight than a soft "lean toward" suffix on the user msg.
                 messages = [{"role": "system", "content": build_system_prompt(style_hint, keywords)}]
@@ -249,14 +256,23 @@ class Dreamer:
                     raise RuntimeError("empty response from Ollama")
 
                 with self._lock:
-                    self._history.append({"role": "user", "content": user_msg})
-                    self._history.append({"role": "assistant", "content": content})
-                    # Bound history.
-                    excess = len(self._history) - self._history_turns * 2
-                    if excess > 0:
-                        self._history = self._history[excess:]
-                    self._latest = content
-                    self._error = None
+                    if self._gen_id != my_gen_id:
+                        # Reset fired during this generation. The result
+                        # was produced under stale state (history was
+                        # different, possibly different keywords too) —
+                        # silently drop it instead of polluting the
+                        # post-reset history with a turn the user wanted
+                        # to throw away.
+                        self._error = None
+                    else:
+                        self._history.append({"role": "user", "content": user_msg})
+                        self._history.append({"role": "assistant", "content": content})
+                        # Bound history.
+                        excess = len(self._history) - self._history_turns * 2
+                        if excess > 0:
+                            self._history = self._history[excess:]
+                        self._latest = content
+                        self._error = None
             except Exception as e:
                 with self._lock:
                     self._error = f"{type(e).__name__}: {e}"
