@@ -125,11 +125,16 @@ class Dreamer:
         self._latest: str | None = None
         self._error: str | None = None
         self._is_dreaming = False
-        # Bumped on reset. Each generation captures the current value at
-        # start; if it changed by the time the HTTP returns, the result is
-        # discarded — otherwise a reset mid-generation lets the old-keyword
-        # dream sneak in afterward.
+        # Bumped on reset. Each generation captures the value at start; if
+        # it changed before the HTTP returns, the result is discarded.
+        # _gen_id_dirty stops repeated reset clicks from compounding into
+        # repeated invalidations — once a reset has bumped the gen_id, the
+        # next reset is a no-op until a successful commit clears the flag.
+        # Without this, an impatient user mashing Reset every few seconds
+        # prevents any generation from ever committing (because every HTTP
+        # cycle would find a fresher gen_id and discard).
         self._gen_id = 0
+        self._gen_id_dirty = False
 
         self._lock = threading.Lock()
         self._request = threading.Event()
@@ -188,7 +193,9 @@ class Dreamer:
         with self._lock:
             self._history.clear()
             self._latest = None
-            self._gen_id += 1
+            if not self._gen_id_dirty:
+                self._gen_id += 1
+                self._gen_id_dirty = True
 
     def shutdown(self) -> None:
         self._stop.set()
@@ -257,12 +264,8 @@ class Dreamer:
 
                 with self._lock:
                     if self._gen_id != my_gen_id:
-                        # Reset fired during this generation. The result
-                        # was produced under stale state (history was
-                        # different, possibly different keywords too) —
-                        # silently drop it instead of polluting the
-                        # post-reset history with a turn the user wanted
-                        # to throw away.
+                        # Reset fired during this generation. Silently drop
+                        # the result.
                         self._error = None
                     else:
                         self._history.append({"role": "user", "content": user_msg})
@@ -273,6 +276,11 @@ class Dreamer:
                             self._history = self._history[excess:]
                         self._latest = content
                         self._error = None
+                        # A successful commit re-arms the gen_id bump for
+                        # the NEXT reset. Without this, after a commit the
+                        # dirty flag would still be set and the next reset
+                        # wouldn't actually invalidate anything.
+                        self._gen_id_dirty = False
             except Exception as e:
                 with self._lock:
                     self._error = f"{type(e).__name__}: {e}"
