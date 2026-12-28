@@ -35,13 +35,14 @@ cd SD-orb
 
 ### 2. Setup Virtual Environment
 ```bash
-python -m venv venv
+python3.11 -m venv venv   # tested on 3.11
 source venv/bin/activate
 ```
 
 ### 3. Install Dependencies
 ```bash
 pip install -r requirements.txt
+pip install -r requirements-build.txt   # needed for builder.py
 ```
 
 ### 4. Download Models
@@ -51,9 +52,10 @@ Place SD 1.5 checkpoints in `models/`. Recommended starter:
 For more variety, see the [Model Bank](#-model-bank) section below.
 
 ### 5. Build TensorRT Engine
-Engine is shape-baked at the resolution in `main.py` (default `384x384`). Takes 10–20 min the first time.
+Engines are compiled for one resolution, 384×384 by default. Takes about 3 min on an RTX 4080, longer on slower cards.
 ```bash
-python builder.py <model_name>
+python builder.py <model_name>              # 384×384
+python builder.py <model_name> --size 512   # 512×512, saved as <model_name>-512
 ```
 - `<model_name>` looks up `models/<model_name>.safetensors` and writes `engines/<model_name>/unet.engine`.
 - Run with no argument to build the legacy default (`realisticVisionV60B1_v51HyperVAE`).
@@ -83,6 +85,8 @@ The viewport title shows live FPS, audio bands, the actual zoom/rot being applie
 | Prompt Playlist | Add / edit / shuffle, Auto Switch on interval | Manual or auto cycling |
 | AI | **Strength** | 0 = pure warp passthrough · 0.3 default · 1 = AI fully redraws each frame |
 | AI | **Temporal Smooth** | Image-space blend with previous output frame |
+| AI | **Fast decoder (TAESD)** | Swaps the full VAE for a tiny one. 2–4× the framerate, slightly different look. Switches live. |
+| AI | **Render size** | 384 or 512. Applies after a restart and needs engines built at that size. |
 | AI | **Bypass AI** | Skip the diffusion step entirely — useful for tuning the warp in isolation |
 | Feedback Engine | **Zoom Base / React** | Constant zoom + bass-driven zoom-in pulse |
 | Feedback Engine | **Rotate Base / React** | Constant rotation + mids-driven rotation |
@@ -129,13 +133,21 @@ Many other SD 1.5 finetunes work the same way (AbsoluteReality, EpicRealism, Cyb
 
 ## 📊 Performance Notes
 
-On an RTX 4080 at 384×384:
-- ~22–26 fps end-to-end (including full-VAE encode + decode and image-space blending)
+End-to-end on an RTX 4080:
+
+| Render size | Full VAE | Fast decoder (TAESD) |
+|---|---|---|
+| 384×384 | ~20 fps | ~40–60 fps |
+| 512×512 | ~11 fps | ~41 fps |
+
+- Zoom and rotation follow real time, so motion speed doesn't change with framerate
 - Recording active: ~0 fps drop (NVENC uses the dedicated video engine)
 - Deep Dream prompt generation: ~1–3 s per dream, runs in a background thread; never blocks the render loop
 - Engine swap: ~1–2 s (releases old engine atomically, falls back if the new one fails to load)
 
-512² or higher requires an engine rebuild and will roughly halve the framerate.
+### Display scaling
+
+The UI follows the desktop's scale (`Xft.dpi`). Override it with `SDORB_UI_SCALE=1.5 python main.py`.
 
 ## 📂 Project Structure
 
@@ -148,7 +160,8 @@ audio_analyzer.py  FFT bands with auto-gain + asymmetric envelope
 dreamer.py         Background Ollama client for evolving dream prompts + keyword steering
 recorder.py        NVENC video + PulseAudio capture, async mux on stop
 midi.py            mido-based MIDI input with learn mode and JSON-persisted mappings
-builder.py         TensorRT engine compiler (gitignored) — accepts <model_name> arg
+builder.py         TensorRT engine compiler — <model_name>, --lora, --size
+ui_scale.py        Matches the UI to the desktop's display scale
 models/            (gitignored) .safetensors checkpoints
 engines/           (gitignored) Compiled TensorRT engines (per-model subdirs)
 recordings/        (gitignored) Output MP4 files

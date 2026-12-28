@@ -1,0 +1,8 @@
+# Extra packages needed only to compile engines with builder.py.
+colored==2.3.2
+cuda-python==12.4.0
+onnx==1.21.0
+onnx-graphsurgeon==0.6.1
+onnxruntime==1.26.0
+onnxscript==0.7.0
+polygraphy==0.49.26

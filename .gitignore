@@ -41,7 +41,6 @@ repomix-output.xml
 test_*.py
 verify_stream.py
 inspect_engine.py
-builder.py
 recordings/
 midi_mappings.json
 settings.json
