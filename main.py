@@ -11,6 +11,7 @@ import dearpygui.dearpygui as dpg
 faulthandler.enable()  # DEBUG: native (CUDA/TRT) crash tracebacks
 
 import settings as settings_io
+import ui_scale
 from audio_analyzer import AudioAnalyzer
 from visualizer import Visualizer
 from pipeline import AIPipeline
@@ -23,11 +24,30 @@ from upscaler import Upscaler
 # ---------------------------------------------------------------------------
 # CONFIGURATION
 # ---------------------------------------------------------------------------
-WIDTH, HEIGHT = 384, 384  # was 512 — requires builder.py engine rebuild
+RENDER_SIZES = (384, 512)
+_SAVED = settings_io.load()
+# Engines are compiled for one resolution, so this picks which ones are usable.
+RENDER_SIZE = _SAVED.get("render_size", 384)
+if RENDER_SIZE not in RENDER_SIZES:
+    RENDER_SIZE = 384
+
+# Frame rate the motion sliders were tuned at. Motion is scaled by real frame
+# time against this, so it looks the same speed at any fps.
+MOTION_REF_FPS = 20.0
 
 
-def discover_engines() -> list[tuple[str, str]]:
-    """Find compiled UNet engines. Supports two layouts:
+def engine_size(engine_dir: str) -> int:
+    """Resolution an engine was compiled for. Older manifests predate the
+    field and were all built at 384."""
+    try:
+        with open(os.path.join(engine_dir, "manifest.json")) as f:
+            return int(json.load(f).get("size", 384))
+    except (OSError, ValueError):
+        return 384
+
+
+def discover_engines(size: int) -> list[tuple[str, str]]:
+    """Find UNet engines compiled for this resolution. Supports two layouts:
     - flat:   engines/<name>.engine
     - subdir: engines/<name>/unet.engine
     Returns [(display_name, path)] sorted alphabetically.
@@ -36,11 +56,11 @@ def discover_engines() -> list[tuple[str, str]]:
     if os.path.isdir("engines"):
         for entry in os.listdir("engines"):
             full = os.path.join("engines", entry)
-            if entry.endswith(".engine") and os.path.isfile(full):
+            if entry.endswith(".engine") and os.path.isfile(full) and size == 384:
                 out.append((entry[:-len(".engine")], full))
             elif os.path.isdir(full) and entry != "onnx":
                 sub = os.path.join(full, "unet.engine")
-                if os.path.isfile(sub):
+                if os.path.isfile(sub) and engine_size(full) == size:
                     out.append((entry, sub))
     return sorted(out)
 
@@ -73,10 +93,20 @@ def resolve_engine(engine_name: str) -> tuple[str | None, list[tuple[str, float]
 
 # Pick whatever engine is available at startup. Hardcoding a single path
 # breaks the moment that engine gets renamed or removed.
-_available_engines = discover_engines()
+_available_engines = discover_engines(RENDER_SIZE)
+if not _available_engines and RENDER_SIZE != 384:
+    print(f"No {RENDER_SIZE}px engines built yet, falling back to 384.")
+    RENDER_SIZE = 384
+    _available_engines = discover_engines(RENDER_SIZE)
+WIDTH = HEIGHT = RENDER_SIZE
 if not _available_engines:
     raise SystemExit("No engines found under engines/. Run `python builder.py <name>` first.")
-STARTUP_ENGINE_NAME, ENGINE_PATH = _available_engines[0]
+# Reopen on the last-used model (or its twin at the other resolution).
+_last = str(_SAVED.get("sd_model_combo", "")).removesuffix("-512")
+STARTUP_ENGINE_NAME, ENGINE_PATH = next(
+    (e for e in _available_engines if e[0].removesuffix("-512") == _last),
+    _available_engines[0],
+)
 MODEL_PATH, STARTUP_LORAS, STARTUP_STYLE = resolve_engine(STARTUP_ENGINE_NAME)
 if MODEL_PATH is None:
     raise SystemExit(
@@ -114,7 +144,6 @@ state["current_p"] = state["prompts"][0]
 # Pre-UI restore: prompt list + current selection have to be applied before
 # refresh_prompt_list() runs, so widgets render with the saved playlist.
 # Other knobs are restored post-UI via dpg.set_value (see further below).
-_SAVED = settings_io.load()
 if isinstance(_SAVED.get("prompts"), list) and _SAVED["prompts"]:
     state["prompts"] = [str(p) for p in _SAVED["prompts"]]
     idx = _SAVED.get("current_p_idx", 0)
@@ -187,6 +216,7 @@ MIDI_CONTROLS = [
     ("auto_sw_cb",      "Auto Switch",      "checkbox", 0,    1),
     ("shuffle_cb",      "Shuffle",          "checkbox", 0,    1),
     ("bypass_ai_cb",    "Bypass AI",        "checkbox", 0,    1),
+    ("fast_vae_cb",     "Fast Decoder",     "checkbox", 0,    1),
     ("deep_dream_cb",   "Deep Dream",       "checkbox", 0,    1),
     ("record_audio_cb", "Record Audio",     "checkbox", 0,    1),
     ("next_prompt",     "→ Next Prompt",    "button",   0,    1),
@@ -270,7 +300,7 @@ def refresh_prompt_list():
     for i, p in enumerate(state["prompts"]):
         with dpg.group(horizontal=True, parent="prompt_list_group"):
             dpg.add_button(label=">", callback=lambda s, a, u: select_prompt(u), user_data=i)
-            dpg.add_input_text(default_value=p, width=230, callback=lambda s, a, u: edit_prompt(u, a), user_data=i)
+            dpg.add_input_text(default_value=p, width=px(230), callback=lambda s, a, u: edit_prompt(u, a), user_data=i)
             dpg.add_button(label="X", callback=lambda s, a, u: remove_prompt(u), user_data=i)
 
 def add_prompt(s, a):
@@ -351,12 +381,26 @@ def apply_midi_updates():
 # UI SETUP
 # ---------------------------------------------------------------------------
 dpg.create_context()
+UI_SCALE = ui_scale.detect_scale()
+ui_scale.apply(UI_SCALE)
+
+
+def px(n: float) -> int:
+    """Design pixels → actual pixels at the desktop's display scale."""
+    return round(n * UI_SCALE)
+
+
 with dpg.texture_registry():
     dpg.add_dynamic_texture(width=WIDTH, height=HEIGHT, default_value=[0]*WIDTH*HEIGHT*4, tag="ai_tex")
 
-DISPLAY_SCALE = 2  # show the 384² render at 768² in the UI
-DISPLAY_W = WIDTH  * DISPLAY_SCALE
-DISPLAY_H = HEIGHT * DISPLAY_SCALE
+DISPLAY_SCALE = 768 / WIDTH  # preview is 768² whatever the render size
+DISPLAY_W = px(WIDTH  * DISPLAY_SCALE)
+DISPLAY_H = px(HEIGHT * DISPLAY_SCALE)
+# Shrink the preview if it plus the prompt strip wouldn't fit on screen.
+_screen_h = ui_scale.screen_height()
+if _screen_h:
+    _fit = min(1.0, max(px(384), _screen_h * 0.88 - px(230)) / DISPLAY_H)
+    DISPLAY_W, DISPLAY_H = round(DISPLAY_W * _fit), round(DISPLAY_H * _fit)
 
 
 def add_copyable_text(default_value, **kwargs):
@@ -373,32 +417,32 @@ def add_copyable_text(default_value, **kwargs):
     return text_id
 
 
-with dpg.window(label="113.RECURSIVE AI — Modular RV6", tag="main_window", width=350 + DISPLAY_W + 40, height=DISPLAY_H + 60):
+with dpg.window(label="113.RECURSIVE AI — Modular RV6", tag="main_window", width=px(390) + DISPLAY_W, height=DISPLAY_H + px(60)):
     # Top prompt strip — spans the full viewport so the prompt has the room
     # it deserves. Negative prompt + strength sit beside each other below.
     dpg.add_input_text(
         tag="prompt_in", default_value=state["current_p"],
         callback=lambda s, a: update_embeds(a),
-        multiline=True, width=-1, height=70,
+        multiline=True, width=-1, height=px(70),
     )
     with dpg.group(horizontal=True):
         dpg.add_input_text(
             label="", tag="neg_prompt_in",
             default_value=state["neg_p"],
             callback=lambda s, a: update_neg_embeds(a),
-            multiline=True, width=-220, height=50,
+            multiline=True, width=px(-220), height=px(50),
         )
         with dpg.group():
             dpg.add_text("Negative prompt + strength", color=(150, 150, 150))
             dpg.add_slider_float(
                 label="", tag="neg_strength_sl",
                 min_value=0.0, max_value=1.5, default_value=0.5,
-                width=180,
+                width=px(180),
             )
     dpg.add_separator()
 
     with dpg.table(header_row=False):
-        dpg.add_table_column(width_fixed=True, init_width_or_weight=330)
+        dpg.add_table_column(width_fixed=True, init_width_or_weight=px(330))
         dpg.add_table_column()
         with dpg.table_row():
             with dpg.group():
@@ -408,7 +452,7 @@ with dpg.window(label="113.RECURSIVE AI — Modular RV6", tag="main_window", wid
                 # =========================================================
 
                 # SD Model picker — hot-swaps the TRT engine in place.
-                _engines = discover_engines()
+                _engines = discover_engines(RENDER_SIZE)
                 _engine_names = [n for n, _ in _engines] or ["(none)"]
                 _engine_paths = {n: p for n, p in _engines}
                 _current_engine_name = STARTUP_ENGINE_NAME if STARTUP_ENGINE_NAME in _engine_paths else _engine_names[0]
@@ -469,20 +513,32 @@ with dpg.window(label="113.RECURSIVE AI — Modular RV6", tag="main_window", wid
                 dpg.add_combo(
                     items=_engine_names, default_value=_current_engine_name,
                     label="SD Model", tag="sd_model_combo",
-                    callback=_swap_sd_model, width=-80,
+                    callback=_swap_sd_model, width=px(-80),
                 )
-                dpg.add_button(label="🎲 Random Engine", tag="random_engine",
+                dpg.add_button(label="Random Engine", tag="random_engine",
                                callback=lambda: _random_engine_swap(), width=-1)
                 add_copyable_text(f"active: {_current_engine_name}", tag="sd_model_status", color=(160, 200, 160))
                 add_copyable_text(
                     _format_engine_details(_current_engine_name),
-                    tag="sd_model_details", color=(160, 160, 200), wrap=320,
+                    tag="sd_model_details", color=(160, 160, 200), wrap=px(320),
                 )
                 dpg.add_separator()
 
                 dpg.add_slider_float(label="AI Strength",     tag="strength_sl", min_value=0.0, max_value=1.0,  default_value=0.3)
                 dpg.add_slider_float(label="Temporal Smooth", tag="delta_sl",    min_value=0.0, max_value=0.98, default_value=0.4)
                 dpg.add_checkbox(label="Bypass AI (raw warp feedback)", tag="bypass_ai_cb", default_value=False)
+                dpg.add_checkbox(label="Fast decoder (TAESD)", tag="fast_vae_cb", default_value=False)
+                dpg.add_combo(
+                    items=[str(s) for s in RENDER_SIZES], default_value=str(RENDER_SIZE),
+                    label="Render size", tag="render_size_combo", width=px(-120),
+                    callback=lambda s, a: dpg.set_value(
+                        "render_size_status",
+                        "" if int(a) == RENDER_SIZE else
+                        "applies after restart" if discover_engines(int(a)) else
+                        f"no {a}px engines built yet",
+                    ),
+                )
+                dpg.add_text("", tag="render_size_status", color=(200, 160, 80))
                 dpg.add_separator()
 
                 with dpg.tab_bar():
@@ -494,7 +550,7 @@ with dpg.window(label="113.RECURSIVE AI — Modular RV6", tag="main_window", wid
                         dpg.add_button(label="Next Prompt", callback=next_prompt, width=-1)
                         dpg.add_separator()
                         with dpg.group(horizontal=True):
-                            dpg.add_input_text(tag="new_prompt_in", hint="Add new prompt...", width=230)
+                            dpg.add_input_text(tag="new_prompt_in", hint="Add new prompt...", width=px(230))
                             dpg.add_button(label="+", callback=add_prompt)
                         with dpg.group(tag="prompt_list_group"):
                             pass
@@ -552,10 +608,10 @@ with dpg.window(label="113.RECURSIVE AI — Modular RV6", tag="main_window", wid
                             label="Influences", tag="dream_keywords_in",
                             hint="e.g. underwater, neon, glass",
                             callback=lambda s, a: dreamer.set_keywords(a),
-                            width=-80,
+                            width=px(-80),
                         )
                         dpg.add_text("Current dream:")
-                        add_copyable_text("(idle)", tag="dream_text", wrap=320)
+                        add_copyable_text("(idle)", tag="dream_text", wrap=px(320))
                         add_copyable_text("", tag="dream_status", color=(200, 160, 80))
 
                         def _reset_dream():
@@ -600,12 +656,12 @@ with dpg.window(label="113.RECURSIVE AI — Modular RV6", tag="main_window", wid
 
                         dpg.add_combo(
                             items=["(none)"], default_value="(none)", tag="audio_in_combo",
-                            label="Device", callback=_select_audio_device, width=-80,
+                            label="Device", callback=_select_audio_device, width=px(-80),
                         )
                         dpg.add_button(label="Refresh Devices", callback=lambda: _refresh_audio_devices(), width=-1)
                         dpg.add_text(
                             "Tip: on Linux, pick a 'monitor' source to react to system audio.",
-                            color=(160, 160, 160), wrap=320,
+                            color=(160, 160, 160), wrap=px(320),
                         )
                         _refresh_audio_devices()
 
@@ -655,7 +711,7 @@ with dpg.window(label="113.RECURSIVE AI — Modular RV6", tag="main_window", wid
 
                         dpg.add_combo(
                             items=["(none)"], default_value="(none)", tag="fs_monitor_combo",
-                            label="Monitor", width=-80,
+                            label="Monitor", width=px(-80),
                         )
                         dpg.add_button(label="Refresh Monitors", callback=lambda: _refresh_monitors(), width=-1)
                         dpg.add_button(label="Open Fullscreen", tag="fs_toggle_btn", callback=lambda: _toggle_fullscreen(), width=-1)
@@ -713,13 +769,13 @@ with dpg.window(label="113.RECURSIVE AI — Modular RV6", tag="main_window", wid
                         dpg.add_combo(
                             items=Upscaler.list_profiles(), default_value=upscaler.profile,
                             label="Model", tag="upscale_profile_combo",
-                            callback=_select_upscaler_profile, width=-80,
+                            callback=_select_upscaler_profile, width=px(-80),
                         )
                         dpg.add_checkbox(
                             label="Enable GPU Upscale", tag="upscale_cb",
                             default_value=False, callback=lambda: _toggle_upscaler(),
                         )
-                        add_copyable_text("off", tag="upscale_status", color=(160, 160, 160), wrap=320)
+                        add_copyable_text("off", tag="upscale_status", color=(160, 160, 160), wrap=px(320))
 
                         dpg.add_separator()
                         # ----- Recording -----
@@ -780,7 +836,7 @@ with dpg.window(label="113.RECURSIVE AI — Modular RV6", tag="main_window", wid
                                     midi.remove_mapping(tag)
                                     return
 
-                        dpg.add_combo(items=[], tag="midi_port_combo", label="Port", callback=_connect_port, width=-80)
+                        dpg.add_combo(items=[], tag="midi_port_combo", label="Port", callback=_connect_port, width=px(-80))
                         dpg.add_button(label="Refresh Ports", callback=lambda: _refresh_ports(), width=-1)
                         add_copyable_text("disconnected", tag="midi_status", color=(180, 180, 180))
                         dpg.add_separator()
@@ -789,13 +845,13 @@ with dpg.window(label="113.RECURSIVE AI — Modular RV6", tag="main_window", wid
                             tag="midi_target_combo",
                             label="Control",
                             default_value=MIDI_CONTROLS[0][1],
-                            width=-80,
+                            width=px(-80),
                         )
                         with dpg.group(horizontal=True):
                             dpg.add_button(label="Listen", callback=lambda: _start_learn())
                             dpg.add_button(label="Cancel", callback=lambda: _cancel_learn())
                             dpg.add_button(label="Clear", callback=lambda: _clear_mapping())
-                        add_copyable_text("", tag="midi_event", color=(200, 200, 120), wrap=320)
+                        add_copyable_text("", tag="midi_event", color=(200, 200, 120), wrap=px(320))
 
                         _refresh_ports()
                         initial_ports = [p for p in MidiController.list_inputs() if "Through" not in p]
@@ -806,7 +862,7 @@ with dpg.window(label="113.RECURSIVE AI — Modular RV6", tag="main_window", wid
             with dpg.group():
                 dpg.add_image("ai_tex", width=DISPLAY_W, height=DISPLAY_H)
 
-dpg.create_viewport(title="113.Recursive AI VJ — RV6", width=350 + DISPLAY_W + 80, height=DISPLAY_H + 100)
+dpg.create_viewport(title="113.Recursive AI VJ — RV6", width=px(400) + DISPLAY_W, height=DISPLAY_H + px(230))
 dpg.setup_dearpygui()
 dpg.show_viewport()
 # Pin the main window to the viewport so DPG doesn't render its own
@@ -824,7 +880,7 @@ _PERSISTED_WIDGETS = (
     "zoom_base_sl", "zoom_sens_sl", "rot_base_sl", "rot_sens_sl",
     "kaleido_mode_combo", "kaleido_band_combo",
     "kaleido_base_sl", "kaleido_sens_sl",
-    "interval_sl", "auto_sw_cb", "shuffle_cb", "bypass_ai_cb",
+    "interval_sl", "auto_sw_cb", "shuffle_cb", "bypass_ai_cb", "fast_vae_cb",
     "brightness_sl", "contrast_sl", "saturation_sl", "gamma_sl",
     "deep_dream_cb", "dream_cpu_cb", "dream_model_cb", "dream_temp_sl",
     "dream_keywords_in", "record_audio_cb", "audio_source_combo",
@@ -891,6 +947,7 @@ if _SAVED.get("upscale_cb"):
 
 def _collect_settings() -> dict:
     out = {tag: dpg.get_value(tag) for tag in _PERSISTED_WIDGETS if dpg.does_item_exist(tag)}
+    out["render_size"] = int(dpg.get_value("render_size_combo"))
     out["prompts"] = list(state["prompts"])
     out["current_p_idx"] = state["current_p_idx"]
     out["current_p"] = state["current_p"]
@@ -923,7 +980,14 @@ def _debug_excepthook(exc_type, exc_value, tb):
     sys.stderr.flush()
 sys.excepthook = _debug_excepthook
 
+_last_frame_t = time.perf_counter()
 while dpg.is_dearpygui_running():
+    _now = time.perf_counter()
+    # Clamped so a stall (model swap, window drag) doesn't cause a visible jump.
+    motion_step = min(2.0, (_now - _last_frame_t) * MOTION_REF_FPS)
+    _last_frame_t = _now
+    ai.fast_vae = dpg.get_value("fast_vae_cb")
+
     if state["auto_switch"] and (time.time() - state["last_switch"] > state["switch_interval"]):
         next_prompt()
 
@@ -955,7 +1019,7 @@ while dpg.is_dearpygui_running():
         'kaleido_base':  dpg.get_value("kaleido_base_sl"),
         'kaleido_sens':  dpg.get_value("kaleido_sens_sl"),
     }
-    img_tensor = viz.apply_feedback(ai_tensor, bands, viz_config)
+    img_tensor = viz.apply_feedback(ai_tensor, bands, viz_config, motion_step)
     warp_diff = (img_tensor - ai_tensor).abs().mean().item()
 
     if dpg.get_value("bypass_ai_cb"):
