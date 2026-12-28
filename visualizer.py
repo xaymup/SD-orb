@@ -20,11 +20,12 @@ class Visualizer:
 
         self._angle_accumulator = 0.0
 
-    def apply_feedback(self, input_tensor, bands, config, step=1.0):
+    def apply_feedback(self, input_tensor, bands, config, step=1.0, fade=True):
         """
         input_tensor: (1, 3, H, W) CUDA tensor in [0, 1].
         step: how much motion to apply, in units of one frame at the 20 fps the
         sliders were tuned at. Keeps speed constant when the frame rate changes.
+        fade: apply the per-frame darkening that keeps feedback from blowing out.
         Returns same shape/device. Stays on GPU end-to-end via F.grid_sample.
         """
         bass, mids, highs = bands
@@ -74,7 +75,7 @@ class Visualizer:
             mode='bilinear', padding_mode='reflection', align_corners=False,
         )
 
-        decay = (0.92 + (highs * 0.06)) ** step
-        warped = warped * decay
+        if fade:
+            warped = warped * (0.92 + (highs * 0.06)) ** step
 
         return warped.clamp(0.0, 1.0)

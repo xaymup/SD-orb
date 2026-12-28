@@ -162,6 +162,9 @@ class AIPipeline:
         # have different LoRAs still need DIFFERENT text encoders, so the key
         # includes the LoRA tuple — not just the checkpoint path.
         self._te_cache: dict[tuple, object] = {}
+        # Half-finished scene refresh: (embeds it was started for, latents,
+        # next timestep index). See refresh_step().
+        self._refresh: tuple | None = None
         # Held during swap_engine; step() try-acquires and bypasses if held.
         # Prevents step() from running with a half-swapped engine state.
         self._swap_lock = threading.Lock()
@@ -226,6 +229,7 @@ class AIPipeline:
                 self.pipe.text_encoder = new_te
 
             self.prev_output = None
+            self._refresh = None
 
     # TAESD works directly in the UNet's scaled latent space, so unlike the full
     # VAE it takes no latent_scale factor.
@@ -249,8 +253,60 @@ class AIPipeline:
         ).to("cuda")
         return self.pipe.text_encoder(tokens.input_ids)[0].half()
 
+    def _denoise(self, noised_latents, t, embeds):
+        """One UNet pass: noised latents at timestep t → predicted clean latents."""
+        scheduler = self.pipe.scheduler
+        model_output = self.unet_engine(
+            scheduler.scale_model_input(noised_latents, t).float(),
+            t.unsqueeze(0).float(),
+            embeds.half(),
+        ).half()
+        out = scheduler.step(model_output, t, noised_latents)
+        return out.denoised if hasattr(out, "denoised") else out.prev_sample
+
+    @staticmethod
+    def _apply_negative(embeds, neg_embeds, neg_strength):
+        if neg_embeds is not None and neg_strength > 0.0:
+            return embeds + neg_strength * (embeds - neg_embeds)
+        return embeds
+
+    @torch.no_grad()
+    def refresh_step(self, embeds, neg_embeds=None, neg_strength=0.0):
+        """Advance a from-scratch image of the prompt by one UNet pass.
+
+        Call once per frame; every 4th call returns the finished
+        (1, 3, H, W) image in [0, 1], the others return None. Spreading the
+        passes out avoids a visible hitch. Restarts if the prompt changes
+        partway through.
+        """
+        if not self._swap_lock.acquire(blocking=False):
+            return None
+        try:
+            if self.unet_engine.context is None:
+                return None
+            timesteps = self.pipe.scheduler.timesteps
+            if self._refresh is None or self._refresh[0] is not embeds:
+                latents, i = torch.randn_like(self.shared_noise), 0
+            else:
+                _, latents, i = self._refresh
+                latents = self.pipe.scheduler.add_noise(
+                    latents, torch.randn_like(latents), timesteps[i].unsqueeze(0),
+                )
+            effective = self._apply_negative(embeds, neg_embeds, neg_strength)
+            latents = self._denoise(latents, timesteps[i], effective)
+            if i + 1 < len(timesteps):
+                self._refresh = (embeds, latents, i + 1)
+                return None
+            self._refresh = None
+            # Always the tiny VAE when available: this is only blended in
+            # faintly, and a full decode would drop frames.
+            image = self._decode(latents, self.tiny_vae is not None)
+            return (image / 2 + 0.5).clamp(0, 1)
+        finally:
+            self._swap_lock.release()
+
     def step(self, input_image, embeds, strength, delta,
-             neg_embeds=None, neg_strength=0.0):
+             neg_embeds=None, neg_strength=0.0, detail=False):
         """
         input_image: (1, 3, H, W) float16 CUDA tensor in [0, 1].
         Returns:     (1, 3, H, W) float16 CUDA tensor in [0, 1].
@@ -261,6 +317,8 @@ class AIPipeline:
         (which would need a second UNet pass and halve FPS) and the only
         option that fits the batch=1 TRT engine without recompiling. Effect
         is weaker than CFG but it's free.
+
+        detail adds a second UNet pass at a lower noise level: sharper, slower.
         """
         # If a swap is in flight, bypass UNet for this frame — the engine
         # and text encoder are momentarily inconsistent.
@@ -275,23 +333,14 @@ class AIPipeline:
                 init_latents = self._encode(x, fast)
 
                 # Fixed mid-range noise level — strength is handled in image space below.
-                t = self.pipe.scheduler.timesteps[2]
-                noised_latents = self.pipe.scheduler.add_noise(init_latents, self.shared_noise, t.unsqueeze(0))
-                latent_model_input = self.pipe.scheduler.scale_model_input(noised_latents, t)
-
-                if neg_embeds is not None and neg_strength > 0.0:
-                    effective_embeds = embeds + neg_strength * (embeds - neg_embeds)
-                else:
-                    effective_embeds = embeds
-
-                model_output = self.unet_engine(
-                    latent_model_input.float(),
-                    t.unsqueeze(0).float(),
-                    effective_embeds.half(),
-                ).half()
-
-                out = self.pipe.scheduler.step(model_output, t, noised_latents)
-                x0_pred = out.denoised if hasattr(out, 'denoised') else out.prev_sample
+                effective_embeds = self._apply_negative(embeds, neg_embeds, neg_strength)
+                timesteps = self.pipe.scheduler.timesteps
+                x0_pred = init_latents
+                for t in timesteps[2:4] if detail else timesteps[2:3]:
+                    noised_latents = self.pipe.scheduler.add_noise(
+                        x0_pred, self.shared_noise, t.unsqueeze(0),
+                    )
+                    x0_pred = self._denoise(noised_latents, t, effective_embeds)
 
                 decoded = self._decode(x0_pred, fast)
                 ai_image = (decoded / 2 + 0.5).clamp(0, 1)

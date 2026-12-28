@@ -35,6 +35,11 @@ if RENDER_SIZE not in RENDER_SIZES:
 # time against this, so it looks the same speed at any fps.
 MOTION_REF_FPS = 20.0
 
+# Scene refresh: how often a fresh image of the prompt is painted, and the
+# frame rate its slider value is defined at.
+REFRESH_INTERVAL_S = 2.0
+REFRESH_REF_FPS = 40.0
+
 
 def engine_size(engine_dir: str) -> int:
     """Resolution an engine was compiled for. Older manifests predate the
@@ -217,6 +222,8 @@ MIDI_CONTROLS = [
     ("shuffle_cb",      "Shuffle",          "checkbox", 0,    1),
     ("bypass_ai_cb",    "Bypass AI",        "checkbox", 0,    1),
     ("fast_vae_cb",     "Fast Decoder",     "checkbox", 0,    1),
+    ("detail_cb",       "Detail Mode",      "checkbox", 0,    1),
+    ("refresh_sl",      "Scene Refresh",    "slider",   0.0,  0.5),
     ("deep_dream_cb",   "Deep Dream",       "checkbox", 0,    1),
     ("record_audio_cb", "Record Audio",     "checkbox", 0,    1),
     ("next_prompt",     "→ Next Prompt",    "button",   0,    1),
@@ -526,6 +533,8 @@ with dpg.window(label="113.RECURSIVE AI — Modular RV6", tag="main_window", wid
 
                 dpg.add_slider_float(label="AI Strength",     tag="strength_sl", min_value=0.0, max_value=1.0,  default_value=0.3)
                 dpg.add_slider_float(label="Temporal Smooth", tag="delta_sl",    min_value=0.0, max_value=0.98, default_value=0.4)
+                dpg.add_slider_float(label="Scene Refresh",   tag="refresh_sl",  min_value=0.0, max_value=0.5,  default_value=0.0)
+                dpg.add_checkbox(label="Detail (2 passes, slower)", tag="detail_cb", default_value=False)
                 dpg.add_checkbox(label="Bypass AI (raw warp feedback)", tag="bypass_ai_cb", default_value=False)
                 dpg.add_checkbox(label="Fast decoder (TAESD)", tag="fast_vae_cb", default_value=False)
                 dpg.add_combo(
@@ -881,6 +890,7 @@ _PERSISTED_WIDGETS = (
     "kaleido_mode_combo", "kaleido_band_combo",
     "kaleido_base_sl", "kaleido_sens_sl",
     "interval_sl", "auto_sw_cb", "shuffle_cb", "bypass_ai_cb", "fast_vae_cb",
+    "detail_cb", "refresh_sl",
     "brightness_sl", "contrast_sl", "saturation_sl", "gamma_sl",
     "deep_dream_cb", "dream_cpu_cb", "dream_model_cb", "dream_temp_sl",
     "dream_keywords_in", "record_audio_cb", "audio_source_combo",
@@ -981,6 +991,9 @@ def _debug_excepthook(exc_type, exc_value, tb):
 sys.excepthook = _debug_excepthook
 
 _last_frame_t = time.perf_counter()
+anchor = None          # latest fresh image, warped along with the feedback
+anchor_embeds = None   # prompt it was painted for
+anchor_t = 0.0
 while dpg.is_dearpygui_running():
     _now = time.perf_counter()
     # Clamped so a stall (model swap, window drag) doesn't cause a visible jump.
@@ -1029,9 +1042,29 @@ while dpg.is_dearpygui_running():
         strength = dpg.get_value("strength_sl")
         delta    = dpg.get_value("delta_sl")
         neg_strength = dpg.get_value("neg_strength_sl")
+
+        # Scene refresh: the feedback loop slowly dissolves the subject into
+        # streaks, so keep mixing in a little of a freshly painted image.
+        refresh = dpg.get_value("refresh_sl")
+        if refresh > 0.0:
+            if anchor is not None:
+                anchor = viz.apply_feedback(anchor, bands, viz_config, motion_step, fade=False)
+            if (anchor is None or anchor_embeds is not state["embeds"]
+                    or _now - anchor_t > REFRESH_INTERVAL_S):
+                fresh = ai.refresh_step(state["embeds"], state["neg_embeds"], neg_strength)
+                if fresh is not None:
+                    anchor, anchor_embeds, anchor_t = fresh, state["embeds"], _now
+            # Don't pull toward the previous prompt while the new one is painted.
+            if anchor is not None and anchor_embeds is state["embeds"]:
+                frames = motion_step * REFRESH_REF_FPS / MOTION_REF_FPS
+                img_tensor = torch.lerp(img_tensor, anchor, 1.0 - (1.0 - refresh) ** frames)
+        else:
+            anchor = None
+
         ai_tensor = ai.step(
             img_tensor, state["embeds"], strength, delta,
             neg_embeds=state["neg_embeds"], neg_strength=neg_strength,
+            detail=dpg.get_value("detail_cb"),
         )
         ai_diff = (ai_tensor - img_tensor).abs().mean().item()
 

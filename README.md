@@ -85,6 +85,8 @@ The viewport title shows live FPS, audio bands, the actual zoom/rot being applie
 | Prompt Playlist | Add / edit / shuffle, Auto Switch on interval | Manual or auto cycling |
 | AI | **Strength** | 0 = pure warp passthrough · 0.3 default · 1 = AI fully redraws each frame |
 | AI | **Temporal Smooth** | Image-space blend with previous output frame |
+| AI | **Scene Refresh** | Every ~2 s a fresh image of the prompt is painted and faintly mixed in, so the subject doesn't dissolve into streaks. 0 = off, try 0.12. |
+| AI | **Detail** | Second UNet pass per frame: sharper, but ~27 instead of ~39 fps at 512. |
 | AI | **Fast decoder (TAESD)** | Swaps the full VAE for a tiny one. 2–4× the framerate, slightly different look. Switches live. |
 | AI | **Render size** | 384 or 512. Applies after a restart and needs engines built at that size. |
 | AI | **Bypass AI** | Skip the diffusion step entirely — useful for tuning the warp in isolation |
