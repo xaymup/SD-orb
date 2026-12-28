@@ -134,6 +134,18 @@ class AIPipeline:
             torch_dtype=torch.float16,
         ).to("cuda")
 
+        # Tiny distilled VAE (TAESD): ~4 ms round trip vs ~38 ms for the full one
+        # at 384x384, for some loss of fidelity. Both stay loaded so the UI can
+        # flip fast_vae between frames.
+        self.fast_vae = False
+        self.tiny_vae = None
+        try:
+            self.tiny_vae = AutoencoderTiny.from_pretrained(
+                "madebyollin/taesd", torch_dtype=torch.float16,
+            ).to("cuda")
+        except Exception as e:
+            print(f"Fast VAE unavailable, using full VAE only: {e}")
+
         print("Loading TensorRT Engine...")
         self.unet_engine = StableTRT10Engine(
             engine_path, latent_h=self.latent_h, latent_w=self.latent_w, embed_dim=768,
@@ -215,6 +227,18 @@ class AIPipeline:
 
             self.prev_output = None
 
+    # TAESD works directly in the UNet's scaled latent space, so unlike the full
+    # VAE it takes no latent_scale factor.
+    def _encode(self, x, fast):
+        if fast:
+            return self.tiny_vae.encode(x).latents
+        return self.vae.encode(x).latent_dist.mode() * self.latent_scale
+
+    def _decode(self, latents, fast):
+        if fast:
+            return self.tiny_vae.decode(latents).sample
+        return self.vae.decode(latents / self.latent_scale).sample
+
     def get_embeds(self, prompt):
         tokens = self.pipe.tokenizer(
             prompt,
@@ -247,7 +271,8 @@ class AIPipeline:
                 return input_image
             with torch.no_grad():
                 x = input_image * 2.0 - 1.0
-                init_latents = self.vae.encode(x).latent_dist.mode() * self.latent_scale
+                fast = self.fast_vae and self.tiny_vae is not None
+                init_latents = self._encode(x, fast)
 
                 # Fixed mid-range noise level — strength is handled in image space below.
                 t = self.pipe.scheduler.timesteps[2]
@@ -268,7 +293,7 @@ class AIPipeline:
                 out = self.pipe.scheduler.step(model_output, t, noised_latents)
                 x0_pred = out.denoised if hasattr(out, 'denoised') else out.prev_sample
 
-                decoded = self.vae.decode(x0_pred / self.latent_scale).sample
+                decoded = self._decode(x0_pred, fast)
                 ai_image = (decoded / 2 + 0.5).clamp(0, 1)
 
                 # Blend in IMAGE space — linear in pixels, so the spatial warp from

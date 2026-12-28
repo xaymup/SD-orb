@@ -20,9 +20,11 @@ class Visualizer:
 
         self._angle_accumulator = 0.0
 
-    def apply_feedback(self, input_tensor, bands, config):
+    def apply_feedback(self, input_tensor, bands, config, step=1.0):
         """
         input_tensor: (1, 3, H, W) CUDA tensor in [0, 1].
+        step: how much motion to apply, in units of one frame at the 20 fps the
+        sliders were tuned at. Keeps speed constant when the frame rate changes.
         Returns same shape/device. Stays on GPU end-to-end via F.grid_sample.
         """
         bass, mids, highs = bands
@@ -31,6 +33,9 @@ class Visualizer:
         # the geometric pull has to outpace that to be perceptible.
         zoom = config['zoom_base'] - (bass * 0.25 * config['zoom_sens'])
         rot  = config['rot_base']  + (mids * 0.15 * config['rot_sens'])
+
+        zoom = max(zoom, 1e-3) ** step
+        rot  = rot * step
 
         new_r   = self.R * zoom
         new_ang = self.ANG + rot
@@ -57,7 +62,7 @@ class Visualizer:
                 # squash/stretch. Use the pre-warp angle so the stretch axis
                 # doesn't spin with the rotate effect.
                 stretch = 0.5 if mode == 'Anisotropic stretch' else 0.3
-                new_r = new_r * (1.0 + amount * stretch * torch.cos(2.0 * self.ANG))
+                new_r = new_r * (1.0 + amount * step * stretch * torch.cos(2.0 * self.ANG))
 
         grid = torch.stack(
             (torch.cos(new_ang) * new_r, torch.sin(new_ang) * new_r),
@@ -69,7 +74,7 @@ class Visualizer:
             mode='bilinear', padding_mode='reflection', align_corners=False,
         )
 
-        decay = 0.92 + (highs * 0.06)
+        decay = (0.92 + (highs * 0.06)) ** step
         warped = warped * decay
 
         return warped.clamp(0.0, 1.0)
