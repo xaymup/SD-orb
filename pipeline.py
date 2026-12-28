@@ -1,4 +1,5 @@
 import gc
+import os
 import threading
 
 import torch
@@ -86,6 +87,70 @@ class StableTRT10Engine:
         return self.out_buf
 
 
+RESIDUAL_NAMES = [f"down_{i}" for i in range(12)] + ["mid"]
+
+
+class ControlEngines:
+    """ControlNet plus a UNet that accepts its output (see control_builder.py).
+
+    The ControlNet writes its residuals straight into the buffers the UNet
+    reads, so nothing is copied between the two."""
+
+    def __init__(self, controlnet_path, unet_path, latent_h, latent_w):
+        self._runtime = trt.Runtime(trt.Logger(trt.Logger.ERROR))
+        self.controlnet, self.controlnet_ctx = self._load(controlnet_path)
+        self.unet, self.unet_ctx = self._load(unet_path)
+        f16, f32 = torch.float16, torch.float32
+
+        def buf(shape, dtype):
+            return torch.zeros(shape, dtype=dtype, device="cuda")
+
+        self.shared = {
+            "sample": buf((1, 4, latent_h, latent_w), f32),
+            "timestep": buf((1,), f32),
+            "encoder_hidden_states": buf((1, 77, 768), f16),
+        }
+        self.image = buf((1, 3, latent_h * 8, latent_w * 8), f16)
+        self.scale = buf((1,), f16)
+        self.latent = buf((1, 4, latent_h, latent_w), f16)
+        # Kept on self: the engines only hold raw addresses, so if these were
+        # garbage collected torch would hand the memory to something else.
+        self.residuals = {
+            n: buf(tuple(self.controlnet.get_tensor_shape(n)), f16) for n in RESIDUAL_NAMES
+        }
+        self._bind(self.controlnet_ctx, {
+            **self.shared, "image": self.image, "scale": self.scale, **self.residuals,
+        })
+        self._bind(self.unet_ctx, {**self.shared, **self.residuals, "latent": self.latent})
+
+    def _load(self, path):
+        with open(path, "rb") as f:
+            engine = self._runtime.deserialize_cuda_engine(f.read())
+        ctx = engine.create_execution_context() if engine is not None else None
+        if ctx is None:
+            raise RuntimeError(f"couldn't load {path} (out of GPU memory?)")
+        return engine, ctx
+
+    @staticmethod
+    def _bind(ctx, tensors):
+        # Shapes are static, so addresses only need setting once.
+        for name, t in tensors.items():
+            if not ctx.set_tensor_address(name, t.data_ptr()):
+                raise RuntimeError(f"engine has no tensor named {name}")
+
+    def __call__(self, sample, timestep, embeds, image, scale):
+        self.shared["sample"].copy_(sample)
+        self.shared["timestep"].copy_(timestep)
+        self.shared["encoder_hidden_states"].copy_(embeds)
+        self.image.copy_(image)
+        self.scale.fill_(scale)
+        stream = torch.cuda.current_stream().cuda_stream
+        for ctx in (self.controlnet_ctx, self.unet_ctx):
+            if not ctx.execute_async_v3(stream):
+                raise RuntimeError("ControlNet inference failed")
+        return self.latent
+
+
 class AIPipeline:
     def __init__(
         self,
@@ -165,6 +230,11 @@ class AIPipeline:
         # Half-finished scene refresh: (embeds it was started for, latents,
         # next timestep index). See refresh_step().
         self._refresh: tuple | None = None
+        # Shape guidance. Loaded on demand by load_control(); used whenever
+        # control_image is set.
+        self._control: ControlEngines | None = None
+        self.control_image = None
+        self.control_scale = 1.0
         # Held during swap_engine; step() try-acquires and bypasses if held.
         # Prevents step() from running with a half-swapped engine state.
         self._swap_lock = threading.Lock()
@@ -253,14 +323,43 @@ class AIPipeline:
         ).to("cuda")
         return self.pipe.text_encoder(tokens.input_ids)[0].half()
 
+    def load_control(self, engine_dir: str) -> None:
+        """Load the shape-guidance engines matching the active UNet engine.
+        Raises FileNotFoundError if they haven't been built."""
+        size = self.latent_h * 8
+        controlnet = f"engines/_control/{size}/controlnet.engine"
+        unet = os.path.join(engine_dir, "unet_control.engine")
+        for path in (controlnet, unet):
+            if not os.path.isfile(path):
+                raise FileNotFoundError(path)
+        with self._swap_lock:
+            self._control = None  # release first, VRAM is tight
+            gc.collect()
+            torch.cuda.empty_cache()
+            self._control = ControlEngines(controlnet, unet, self.latent_h, self.latent_w)
+
+    def unload_control(self) -> None:
+        with self._swap_lock:
+            self._control = None
+            gc.collect()
+            torch.cuda.empty_cache()
+
+    @property
+    def control_ready(self) -> bool:
+        return self._control is not None
+
     def _denoise(self, noised_latents, t, embeds):
         """One UNet pass: noised latents at timestep t → predicted clean latents."""
         scheduler = self.pipe.scheduler
-        model_output = self.unet_engine(
-            scheduler.scale_model_input(noised_latents, t).float(),
-            t.unsqueeze(0).float(),
-            embeds.half(),
-        ).half()
+        model_input = scheduler.scale_model_input(noised_latents, t)
+        if self._control is not None and self.control_image is not None:
+            model_output = self._control(
+                model_input, t.unsqueeze(0), embeds, self.control_image, self.control_scale,
+            )
+        else:
+            model_output = self.unet_engine(
+                model_input.float(), t.unsqueeze(0).float(), embeds.half(),
+            ).half()
         out = scheduler.step(model_output, t, noised_latents)
         return out.denoised if hasattr(out, "denoised") else out.prev_sample
 

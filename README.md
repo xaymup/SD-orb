@@ -60,7 +60,13 @@ python builder.py <model_name> --size 512   # 512×512, saved as <model_name>-51
 - `<model_name>` looks up `models/<model_name>.safetensors` and writes `engines/<model_name>/unet.engine`.
 - Run with no argument to build the legacy default (`realisticVisionV60B1_v51HyperVAE`).
 
-### 6. (Optional) Start Ollama for Deep Dream
+### 6. (Optional) Shape engines
+The **Shapes** tab needs a ControlNet. Put `config.json` and `diffusion_pytorch_model.safetensors` from [QR Code Monster v2](https://huggingface.co/monster-labs/control_v1p_sd15_qrcode_monster/tree/main/v2) in `models/controlnet/qrcode_monster_v2/`, then add it to engines you've already built:
+```bash
+python control_builder.py <engine_name>     # e.g. realisticvision-512
+```
+
+### 7. (Optional) Start Ollama for Deep Dream
 ```bash
 ollama serve &
 ollama pull llama3.1:8b
@@ -90,6 +96,8 @@ The viewport title shows live FPS, audio bands, the actual zoom/rot being applie
 | AI | **Fast decoder (TAESD)** | Swaps the full VAE for a tiny one. 2–4× the framerate, slightly different look. Switches live. |
 | AI | **Render size** | 384 or 512. Applies after a restart and needs engines built at that size. |
 | AI | **Bypass AI** | Skip the diffusion step entirely — useful for tuning the warp in isolation |
+| Shapes | **Paint onto a shape** | The AI paints the prompt onto a music-driven shape: blobs, spectrum ring, bars, a dancer, or your logo/text. ~33 fps at 512. |
+| Shapes | **Strength / Glow / Size / React** | Glow 0 hides the shape in the scenery, higher makes it stand out. React is how hard it moves with the music. |
 | Feedback Engine | **Zoom Base / React** | Constant zoom + bass-driven zoom-in pulse |
 | Feedback Engine | **Rotate Base / React** | Constant rotation + mids-driven rotation |
 | Feedback Engine | **Audio Smooth** | Release time of the envelope follower |
@@ -158,7 +166,9 @@ main.py            Entry point, UI, main render loop
 pipeline.py        SD1.5 + LCM TRT pipeline (image-space strength/temporal blend,
                    atomic engine swap, canonical SD 1.5 VAE)
 visualizer.py      Polar warp + decay, all on GPU via F.grid_sample
-audio_analyzer.py  FFT bands with auto-gain + asymmetric envelope
+audio_analyzer.py  Threaded capture: FFT bands, spectrum and beat detection
+shapes.py          Music-driven shapes that guide the ControlNet
+control_builder.py Builds the ControlNet engines for the Shapes tab
 dreamer.py         Background Ollama client for evolving dream prompts + keyword steering
 recorder.py        NVENC video + PulseAudio capture, async mux on stop
 midi.py            mido-based MIDI input with learn mode and JSON-persisted mappings
