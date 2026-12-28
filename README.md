@@ -2,7 +2,7 @@
 
 **SD-orb** is a high-performance, real-time AI VJ orchestrator. It combines the power of Stable Diffusion (via NVIDIA TensorRT) with audio-reactive feedback loops to create immersive, recursive visuals that respond to live music.
 
-![Sample Output](test_lcm.png)
+![SD-orb running RealisticVision at 512×512](docs/screenshot.png)
 
 ## 🚀 Key Features
 

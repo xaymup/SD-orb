@@ -552,7 +552,7 @@ with dpg.window(label="113.RECURSIVE AI — Modular RV6", tag="main_window", wid
                         with dpg.group(horizontal=True):
                             dpg.add_input_text(tag="new_prompt_in", hint="Add new prompt...", width=px(230))
                             dpg.add_button(label="+", callback=add_prompt)
-                        with dpg.group(tag="prompt_list_group"):
+                        with dpg.child_window(tag="prompt_list_group", height=px(130), border=False):
                             pass
                         refresh_prompt_list()
 

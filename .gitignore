@@ -32,6 +32,7 @@ Thumbs.db
 
 # Project specific artifacts
 *.png
+!docs/*.png
 *.jpg
 *.jpeg
 *.gif
