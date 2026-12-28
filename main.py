@@ -1,9 +1,14 @@
+import faulthandler
 import json
 import os
+import sys
 import time
+import traceback
 import torch
 import numpy as np
 import dearpygui.dearpygui as dpg
+
+faulthandler.enable()  # DEBUG: native (CUDA/TRT) crash tracebacks
 
 import settings as settings_io
 from audio_analyzer import AudioAnalyzer
@@ -353,6 +358,21 @@ DISPLAY_SCALE = 2  # show the 384² render at 768² in the UI
 DISPLAY_W = WIDTH  * DISPLAY_SCALE
 DISPLAY_H = HEIGHT * DISPLAY_SCALE
 
+
+def add_copyable_text(default_value, **kwargs):
+    """add_text + right-click 'Copy' popup. Value is read at click time
+    so dynamic widgets (dream prompt, status lines) copy their *current*
+    text, not whatever was set at construction."""
+    text_id = dpg.add_text(default_value, **kwargs)
+    with dpg.popup(text_id, mousebutton=dpg.mvMouseButton_Right):
+        dpg.add_button(
+            label="Copy",
+            user_data=text_id,
+            callback=lambda s, a, u: dpg.set_clipboard_text(dpg.get_value(u) or ""),
+        )
+    return text_id
+
+
 with dpg.window(label="113.RECURSIVE AI — Modular RV6", tag="main_window", width=350 + DISPLAY_W + 40, height=DISPLAY_H + 60):
     # Top prompt strip — spans the full viewport so the prompt has the room
     # it deserves. Negative prompt + strength sit beside each other below.
@@ -453,8 +473,8 @@ with dpg.window(label="113.RECURSIVE AI — Modular RV6", tag="main_window", wid
                 )
                 dpg.add_button(label="🎲 Random Engine", tag="random_engine",
                                callback=lambda: _random_engine_swap(), width=-1)
-                dpg.add_text(f"active: {_current_engine_name}", tag="sd_model_status", color=(160, 200, 160))
-                dpg.add_text(
+                add_copyable_text(f"active: {_current_engine_name}", tag="sd_model_status", color=(160, 200, 160))
+                add_copyable_text(
                     _format_engine_details(_current_engine_name),
                     tag="sd_model_details", color=(160, 160, 200), wrap=320,
                 )
@@ -535,8 +555,8 @@ with dpg.window(label="113.RECURSIVE AI — Modular RV6", tag="main_window", wid
                             width=-80,
                         )
                         dpg.add_text("Current dream:")
-                        dpg.add_text("(idle)", tag="dream_text", wrap=320)
-                        dpg.add_text("", tag="dream_status", color=(200, 160, 80))
+                        add_copyable_text("(idle)", tag="dream_text", wrap=320)
+                        add_copyable_text("", tag="dream_status", color=(200, 160, 80))
 
                         def _reset_dream():
                             # Clear LLM history + cached dream so the next
@@ -639,7 +659,7 @@ with dpg.window(label="113.RECURSIVE AI — Modular RV6", tag="main_window", wid
                         )
                         dpg.add_button(label="Refresh Monitors", callback=lambda: _refresh_monitors(), width=-1)
                         dpg.add_button(label="Open Fullscreen", tag="fs_toggle_btn", callback=lambda: _toggle_fullscreen(), width=-1)
-                        dpg.add_text("closed", tag="fs_status", color=(160, 200, 160))
+                        add_copyable_text("closed", tag="fs_status", color=(160, 200, 160))
                         _refresh_monitors()
 
                         dpg.add_separator()
@@ -699,7 +719,7 @@ with dpg.window(label="113.RECURSIVE AI — Modular RV6", tag="main_window", wid
                             label="Enable GPU Upscale", tag="upscale_cb",
                             default_value=False, callback=lambda: _toggle_upscaler(),
                         )
-                        dpg.add_text("off", tag="upscale_status", color=(160, 160, 160), wrap=320)
+                        add_copyable_text("off", tag="upscale_status", color=(160, 160, 160), wrap=320)
 
                         dpg.add_separator()
                         # ----- Recording -----
@@ -720,7 +740,7 @@ with dpg.window(label="113.RECURSIVE AI — Modular RV6", tag="main_window", wid
                         dpg.add_combo(items=["system", "mic"], default_value="system",
                                       label="Audio source", tag="audio_source_combo")
                         dpg.add_button(label="Start Recording", tag="record_btn", callback=_toggle_record, width=-1)
-                        dpg.add_text("", tag="record_status", color=(220, 120, 120))
+                        add_copyable_text("", tag="record_status", color=(220, 120, 120))
 
                         dpg.add_separator()
                         # ----- MIDI Learn -----
@@ -762,7 +782,7 @@ with dpg.window(label="113.RECURSIVE AI — Modular RV6", tag="main_window", wid
 
                         dpg.add_combo(items=[], tag="midi_port_combo", label="Port", callback=_connect_port, width=-80)
                         dpg.add_button(label="Refresh Ports", callback=lambda: _refresh_ports(), width=-1)
-                        dpg.add_text("disconnected", tag="midi_status", color=(180, 180, 180))
+                        add_copyable_text("disconnected", tag="midi_status", color=(180, 180, 180))
                         dpg.add_separator()
                         dpg.add_combo(
                             items=[label for _, label, *_ in MIDI_CONTROLS],
@@ -775,7 +795,7 @@ with dpg.window(label="113.RECURSIVE AI — Modular RV6", tag="main_window", wid
                             dpg.add_button(label="Listen", callback=lambda: _start_learn())
                             dpg.add_button(label="Cancel", callback=lambda: _cancel_learn())
                             dpg.add_button(label="Clear", callback=lambda: _clear_mapping())
-                        dpg.add_text("", tag="midi_event", color=(200, 200, 120), wrap=320)
+                        add_copyable_text("", tag="midi_event", color=(200, 200, 120), wrap=320)
 
                         _refresh_ports()
                         initial_ports = [p for p in MidiController.list_inputs() if "Through" not in p]
@@ -890,9 +910,19 @@ _last_save = time.time()
 ai_tensor = torch.rand(1, 3, HEIGHT, WIDTH, device="cuda", dtype=torch.float16)
 ai_rgba = np.ones((HEIGHT, WIDTH, 4), dtype=np.float32)
 
-print("VJ SYSTEM ONLINE (RECURSIVE MODE)!")
+print("VJ SYSTEM ONLINE (RECURSIVE MODE)!", flush=True)
 fps_frames = 0
 fps_t0 = time.time()
+
+# DEBUG: surface unhandled exceptions with a tagged traceback so an external
+# monitor can spot them quickly. Default Python excepthook already prints to
+# stderr, but the [FATAL] tag is grep-friendly.
+def _debug_excepthook(exc_type, exc_value, tb):
+    sys.stderr.write("\n[FATAL] unhandled exception in render thread:\n")
+    traceback.print_exception(exc_type, exc_value, tb, file=sys.stderr)
+    sys.stderr.flush()
+sys.excepthook = _debug_excepthook
+
 while dpg.is_dearpygui_running():
     if state["auto_switch"] and (time.time() - state["last_switch"] > state["switch_interval"]):
         next_prompt()
