@@ -138,6 +138,15 @@ class StaticEngine:
 CONTROLNET_FILES = {"shape": "controlnet.engine", "depth": "depth.engine", "pose": "pose.engine"}
 
 
+def _finish(parts):
+    """Run a generator to its end and return its result."""
+    while True:
+        try:
+            next(parts)
+        except StopIteration as done:
+            return done.value
+
+
 class ControlEngines:
     """One or more ControlNets plus a UNet that accepts their summed output
     (see control_builder.py)."""
@@ -205,8 +214,9 @@ class ControlEngines:
         self._bind(ctx, {**self.shared, "image": image, "scale": scale, **residuals})
         self.nets[kind] = (engine, ctx, image, scale, residuals)
 
-    def __call__(self, sample, timestep, embeds, controls):
-        """controls: list of (kind, image, scale), all of them loaded."""
+    def run(self, sample, timestep, embeds, controls):
+        """controls: list of (kind, image, scale), all of them loaded.
+        A generator like AIPipeline.step_parts; returns the UNet's output."""
         self.shared["sample"].copy_(sample)
         self.shared["timestep"].copy_(timestep)
         self.shared["encoder_hidden_states"].copy_(embeds)
@@ -222,6 +232,7 @@ class ControlEngines:
                     total.copy_(residuals[name])
                 else:
                     total.add_(residuals[name])
+            yield
         if not self.unet_ctx.execute_async_v3(stream):
             raise RuntimeError("controlled UNet inference failed")
         return self.latent
@@ -262,6 +273,7 @@ class AIPipeline:
         self._fuse_loras_into_pipe(self.pipe, loras or [])
         self.pipe.scheduler = LCMScheduler.from_config(self.pipe.scheduler.config)
         self.pipe.scheduler.set_timesteps(4, device="cuda")
+        self._timesteps = self._timestep_constants(self.pipe.scheduler)
 
         # Canonical SD 1.5 VAE for ALL models. The HyperVAE shipped with
         # RealisticVision uses a slightly different latent distribution than
@@ -456,22 +468,42 @@ class AIPipeline:
             return []
         return [c for c in self.controls if c[2] > 0 and c[0] in self._control.nets]
 
-    def _denoise(self, noised_latents, t, embeds):
-        """One UNet pass: noised latents at timestep t → predicted clean latents."""
-        scheduler = self.pipe.scheduler
-        model_input = scheduler.scale_model_input(noised_latents, t)
+    @staticmethod
+    def _timestep_constants(scheduler):
+        """The scheduler's maths as plain numbers, one entry per timestep:
+        (tensor for the engine, timestep, sqrt(alpha), sqrt(1 - alpha), c_skip,
+        c_out). The scheduler itself reads values back from the GPU, and each
+        read makes the app wait until the GPU has finished everything queued."""
+        out = []
+        for t in scheduler.timesteps.tolist():
+            alpha = float(scheduler.alphas_cumprod[t])
+            c_skip, c_out = scheduler.get_scalings_for_boundary_condition_discrete(t)
+            out.append((
+                torch.tensor([float(t)], device="cuda"), t,
+                alpha ** 0.5, (1.0 - alpha) ** 0.5, float(c_skip), float(c_out),
+            ))
+        return out
+
+    def _add_noise(self, latents, noise, i):
+        _, _, signal, sigma, _, _ = self._timesteps[i]
+        return latents * signal + noise * sigma
+
+    def _denoise(self, noised_latents, i, embeds):
+        """One UNet pass: latents noised to timestep i → predicted clean latents.
+        A generator like step_parts."""
+        timestep, t, signal, sigma, c_skip, c_out = self._timesteps[i]
         # The shape only steers the noisy early passes, which decide the layout.
         # Later passes use the plain model: controlled all the way through, it
         # flattens subjects into white cut-outs.
         controls = self._active_controls() if t >= CONTROL_MIN_TIMESTEP else []
         if controls:
-            model_output = self._control(model_input, t.unsqueeze(0), embeds, controls)
+            noise = yield from self._control.run(noised_latents, timestep, embeds, controls)
         else:
-            model_output = self.unet_engine(
-                model_input.float(), t.unsqueeze(0).float(), embeds.half(),
-            ).half()
-        out = scheduler.step(model_output, t, noised_latents)
-        return out.denoised if hasattr(out, "denoised") else out.prev_sample
+            noise = self.unet_engine(noised_latents, timestep, embeds)
+        clean = (noised_latents - sigma * noise) / signal
+        clean = c_out * clean + c_skip * noised_latents
+        yield
+        return clean
 
     @staticmethod
     def _apply_negative(embeds, neg_embeds, neg_strength):
@@ -479,31 +511,31 @@ class AIPipeline:
             return embeds + neg_strength * (embeds - neg_embeds)
         return embeds
 
+    def refresh_step(self, *args, **kwargs):
+        return _finish(self.refresh_parts(*args, **kwargs))
+
     @torch.no_grad()
-    def refresh_step(self, embeds, neg_embeds=None, neg_strength=0.0):
+    def refresh_parts(self, embeds, neg_embeds=None, neg_strength=0.0):
         """Advance a from-scratch image of the prompt by one UNet pass.
 
         Call once per frame; every 4th call returns the finished
         (1, 3, H, W) image in [0, 1], the others return None. Spreading the
         passes out avoids a visible hitch. Restarts if the prompt changes
-        partway through.
+        partway through. A generator like step_parts.
         """
         if not self._swap_lock.acquire(blocking=False):
             return None
         try:
             if self.unet_engine.context is None:
                 return None
-            timesteps = self.pipe.scheduler.timesteps
             if self._refresh is None or self._refresh[0] is not embeds:
                 latents, i = torch.randn_like(self.shared_noise), 0
             else:
                 _, latents, i = self._refresh
-                latents = self.pipe.scheduler.add_noise(
-                    latents, torch.randn_like(latents), timesteps[i].unsqueeze(0),
-                )
+                latents = self._add_noise(latents, torch.randn_like(latents), i)
             effective = self._apply_negative(embeds, neg_embeds, neg_strength)
-            latents = self._denoise(latents, timesteps[i], effective)
-            if i + 1 < len(timesteps):
+            latents = yield from self._denoise(latents, i, effective)
+            if i + 1 < len(self._timesteps):
                 self._refresh = (embeds, latents, i + 1)
                 return None
             self._refresh = None
@@ -514,9 +546,17 @@ class AIPipeline:
         finally:
             self._swap_lock.release()
 
-    def step(self, input_image, embeds, strength, delta,
-             neg_embeds=None, neg_strength=0.0, detail=False, hint=None):
-        """
+    def step(self, *args, **kwargs):
+        return _finish(self.step_parts(*args, **kwargs))
+
+    @torch.no_grad()
+    def step_parts(self, input_image, embeds, strength, delta,
+                   neg_embeds=None, neg_strength=0.0, detail=False, hint=None):
+        """Paint one frame. A generator that yields after queueing each part
+        of the work on the GPU and returns the image, so the caller can keep
+        drawing in the meantime. The GPU may still be busy with the last parts
+        when it returns. step() is the same without the pauses.
+
         input_image: (1, 3, H, W) float16 CUDA tensor in [0, 1].
         Returns:     (1, 3, H, W) float16 CUDA tensor in [0, 1].
 
@@ -541,36 +581,32 @@ class AIPipeline:
         try:
             if self.unet_engine.context is None:
                 return input_image
-            with torch.no_grad():
-                x = (input_image if hint is None else hint) * 2.0 - 1.0
-                fast = self.fast_vae and self.tiny_vae is not None
-                # Always the tiny encoder when there is one: the picture gets
-                # noised right after, so only the decoder's quality shows.
-                init_latents = self._encode(x, self.tiny_vae is not None)
+            x = (input_image if hint is None else hint) * 2.0 - 1.0
+            fast = self.fast_vae and self.tiny_vae is not None
+            # Always the tiny encoder when there is one: the picture gets
+            # noised right after, so only the decoder's quality shows.
+            init_latents = self._encode(x, self.tiny_vae is not None)
 
-                # Fixed mid-range noise level — strength is handled in image space below.
-                effective_embeds = self._apply_negative(embeds, neg_embeds, neg_strength)
-                timesteps = self.pipe.scheduler.timesteps
-                x0_pred = init_latents
-                first = 2 if hint is None else 1
-                for t in timesteps[first:4 if detail else 3]:
-                    noised_latents = self.pipe.scheduler.add_noise(
-                        x0_pred, self.shared_noise, t.unsqueeze(0),
-                    )
-                    x0_pred = self._denoise(noised_latents, t, effective_embeds)
+            # Fixed mid-range noise level — strength is handled in image space below.
+            effective_embeds = self._apply_negative(embeds, neg_embeds, neg_strength)
+            x0_pred = init_latents
+            first = 2 if hint is None else 1
+            for i in range(first, 4 if detail else 3):
+                noised_latents = self._add_noise(x0_pred, self.shared_noise, i)
+                x0_pred = yield from self._denoise(noised_latents, i, effective_embeds)
 
-                decoded = self._decode(x0_pred, fast)
-                ai_image = (decoded / 2 + 0.5).clamp(0, 1)
+            decoded = self._decode(x0_pred, fast)
+            ai_image = (decoded / 2 + 0.5).clamp(0, 1)
 
-                # Blend in IMAGE space — linear in pixels, so the spatial warp from
-                # the visualizer is preserved at (1-strength) weight directly.
-                output = torch.lerp(input_image, ai_image, strength)
+            # Blend in IMAGE space — linear in pixels, so the spatial warp from
+            # the visualizer is preserved at (1-strength) weight directly.
+            output = torch.lerp(input_image, ai_image, strength)
 
-                # Temporal smooth also in image space.
-                if self.prev_output is not None:
-                    output = torch.lerp(output, self.prev_output, delta)
-                self.prev_output = output.detach()
+            # Temporal smooth also in image space.
+            if self.prev_output is not None:
+                output = torch.lerp(output, self.prev_output, delta)
+            self.prev_output = output.detach()
 
-                return output
+            return output
         finally:
             self._swap_lock.release()

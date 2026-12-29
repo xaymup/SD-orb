@@ -107,6 +107,7 @@ The viewport title shows live FPS, audio bands, the actual zoom/rot being applie
 | AI | **Temporal Smooth** | Image-space blend with previous output frame |
 | AI | **Scene Refresh** | Every ~2 s a fresh image of the prompt is painted and faintly mixed in, so the subject doesn't dissolve into streaks. 0 = off, try 0.12. |
 | AI | **Detail** | Second UNet pass per frame: sharper, but ~27 instead of ~39 fps at 512. |
+| AI | **Smooth motion** | Draws the camera movement at up to 60 fps while the AI is still painting the next frame. The window title shows both rates. |
 | AI | **Fast decoder** | Swaps the full VAE for a tiny one. 2–4× the framerate, slightly different look. Switches live. |
 | AI | **Render size** | 384 or 512. Applies after a restart and needs engines built at that size. |
 | AI | **Bypass AI** | Skip the diffusion step entirely — useful for tuning the warp in isolation |

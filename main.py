@@ -230,6 +230,7 @@ MIDI_CONTROLS = [
     ("bypass_ai_cb",    "Bypass AI",        "checkbox", 0,    1),
     ("fast_vae_cb",     "Fast Decoder",     "checkbox", 0,    1),
     ("detail_cb",       "Detail Mode",      "checkbox", 0,    1),
+    ("smooth_cb",       "Smooth Motion",    "checkbox", 0,    1),
     ("refresh_sl",      "Scene Refresh",    "slider",   0.0,  0.5),
     ("shape_cb",        "Shape On/Off",     "checkbox", 0,    1),
     ("next_shape",      "Next Shape",       "button",   0,    1),
@@ -604,6 +605,7 @@ with dpg.window(label="113.RECURSIVE AI — Modular RV6", tag="main_window", wid
                 dpg.add_slider_float(label="AI Strength",     tag="strength_sl", min_value=0.0, max_value=1.0,  default_value=0.3)
                 dpg.add_slider_float(label="Temporal Smooth", tag="delta_sl",    min_value=0.0, max_value=0.98, default_value=0.4)
                 dpg.add_slider_float(label="Scene Refresh",   tag="refresh_sl",  min_value=0.0, max_value=0.5,  default_value=0.0)
+                dpg.add_checkbox(label="Smooth motion (draw frames in between)", tag="smooth_cb", default_value=True)
                 dpg.add_checkbox(label="Detail (2 passes, slower)", tag="detail_cb", default_value=False)
                 dpg.add_checkbox(label="Bypass AI (raw warp feedback)", tag="bypass_ai_cb", default_value=False)
                 dpg.add_checkbox(label="Fast decoder (softer faces and textures)", tag="fast_vae_cb", default_value=False)
@@ -1012,7 +1014,7 @@ _PERSISTED_WIDGETS = (
     "kaleido_mode_combo", "kaleido_band_combo",
     "kaleido_base_sl", "kaleido_sens_sl",
     "interval_sl", "auto_sw_cb", "shuffle_cb", "bypass_ai_cb", "fast_vae_cb",
-    "detail_cb", "refresh_sl",
+    "detail_cb", "refresh_sl", "smooth_cb",
     "shape_cb", "shape_mode_combo", "shape_strength_sl", "shape_size_sl", "shape_glow_sl",
     "shape_react_sl", "shape_invert_cb", "shape_text_in", "shape_image_in",
     "scene_cb", "scene_mode_combo", "scene_strength_sl", "scene_speed_sl", "scene_react_sl",
@@ -1141,14 +1143,89 @@ def _wake_stuck_window():
 
 threading.Thread(target=_wake_stuck_window, daemon=True).start()
 
+SMOOTH_FPS = 60.0   # how often to draw while the AI is painting
+BLEND_PART = 0.5    # share of the wait spent dissolving into the new AI frame
+
+# In-between frames run on their own GPU stream so they don't queue up behind
+# the AI's work.
+_draw_stream = torch.cuda.Stream()
+_shown_frames = 0
+
+
+def show(image, overlay=None):
+    """Draw one frame everywhere: window, fullscreen output and recording.
+
+    image is the AI picture; overlay replaces it for the preview checkboxes."""
+    global _render_started, _shown_frames
+    # Color decoration goes on the DISPLAY path only. The recursive ai_tensor
+    # stays raw so a brightness boost doesn't compound to white in a few frames.
+    display_tensor = overlay if overlay is not None else adjust_color(
+        image,
+        brightness=dpg.get_value("brightness_sl"),
+        contrast=dpg.get_value("contrast_sl"),
+        saturation=dpg.get_value("saturation_sl"),
+        gamma=dpg.get_value("gamma_sl"),
+    )
+    # Single GPU→CPU copy per frame for the UI texture (always at native res).
+    ai_rgba[:, :, :3] = display_tensor[0].permute(1, 2, 0).float().cpu().numpy()
+    dpg.set_value("ai_tex", ai_rgba.ravel())
+
+    # Downstream consumers (recorder, fullscreen) want the upscaled frame
+    # when the upscaler is on, the color-adjusted native frame otherwise.
+    # The DPG preview always stays at native res — no point spending GPU on
+    # a higher-res preview that just gets squashed back into the UI thumbnail.
+    if recorder.is_recording or fullscreen.is_open():
+        if upscaler.enabled and upscaler.is_loaded():
+            upscaled = upscaler.upscale(display_tensor)
+            output_rgb = (
+                upscaled[0].permute(1, 2, 0).float().cpu().numpy() * 255.0
+            ).clip(0, 255).astype(np.uint8)
+        else:
+            output_rgb = (ai_rgba[:, :, :3] * 255.0).clip(0, 255).astype(np.uint8)
+        if recorder.is_recording:
+            recorder.write_frame(output_rgb)
+        if fullscreen.is_open():
+            fullscreen.update(output_rgb)
+
+    _render_started = time.perf_counter()
+    dpg.render_dearpygui_frame()
+    _render_started = None
+    _shown_frames += 1
+
+
+def run_parts(parts, idle):
+    """Run a generator of GPU work, calling idle() while the GPU is busy.
+    Keeps two parts queued: enough that the GPU never waits for us, few enough
+    that queueing doesn't block (it does once the GPU's queue is full)."""
+    pending = []
+    result, finished = None, False
+    while pending or not finished:
+        if not finished and len(pending) < 2:
+            try:
+                next(parts)
+            except StopIteration as done:
+                result, finished = done.value, True
+            event = torch.cuda.Event()
+            event.record()
+            pending.append(event)
+        if pending[0].query():
+            pending.pop(0)
+        elif finished or len(pending) >= 2:
+            idle()
+    return result
+
+
 _last_frame_t = time.perf_counter()
+last_shape_mask = older_shape_mask = None
+aligned_tensor = None  # previous picture, moved to line up with ai_tensor
 anchor = None          # latest fresh image, warped along with the feedback
 anchor_embeds = None   # prompt it was painted for
 anchor_t = 0.0
 while dpg.is_dearpygui_running():
     _now = time.perf_counter()
     # Clamped so a stall (model swap, window drag) doesn't cause a visible jump.
-    motion_step = min(2.0, (_now - _last_frame_t) * MOTION_REF_FPS)
+    motion_dt = _now - _last_frame_t
+    motion_step = min(2.0, motion_dt * MOTION_REF_FPS)
     _last_frame_t = _now
     ai.fast_vae = dpg.get_value("fast_vae_cb")
 
@@ -1221,24 +1298,68 @@ while dpg.is_dearpygui_running():
             controls.append(("shape", shapes.control_image(shape_mask, shape_glow), shape_strength))
     ai.controls = controls
 
-    def move(image, fade=True):
-        """One frame of camera motion: through the 3D scene, or the 2D zoom."""
+    # The picture on screen was painted around earlier shapes, not this one.
+    matte = None
+    if scene_on and shape_on:
+        matte = scenes.matte(shape_mask if last_shape_mask is None else last_shape_mask, older_shape_mask)
+    older_shape_mask, last_shape_mask = last_shape_mask, shape_mask
+
+    def move(image, fade=True, part=1.0):
+        """One AI frame's worth of camera motion, or the given part of it:
+        through the 3D scene, or the 2D zoom."""
         if scene_on:
-            inverse = scene_depth / SCENE_NEAR
-            if shape_on:
-                inverse = inverse * (1.0 - shape_mask)  # the shape doesn't fly past
-            return viz.fly(
-                image, inverse, advance, roll,
-                SCENE_HORIZON.get(scene_mode, 0.0), bands[2], motion_step, fade,
+            # Two layers: the scenery flies past, the shape stays with the camera.
+            scenery = image if matte is None else scenes.fill_behind(image, matte)
+            moved = viz.fly(
+                scenery, scene_depth / SCENE_NEAR, advance * part, roll * part,
+                SCENE_HORIZON.get(scene_mode, 0.0), bands[2], motion_step * part, fade,
             )
-        return viz.apply_feedback(image, bands, viz_config, motion_step, fade=fade)
+            return moved if matte is None else torch.lerp(moved, image, matte.to(image.dtype))
+        return viz.apply_feedback(image, bands, viz_config, motion_step * part, fade=fade)
+
+    overlay = None
+    if shape_mask is not None and dpg.get_value("shape_preview_cb"):
+        overlay = shape_mask.expand(1, 3, -1, -1)
+    if scene_depth is not None and dpg.get_value("scene_preview_cb"):
+        overlay = scenes.control_image(scene_depth)
 
     img_tensor = move(ai_tensor)
-    warp_diff = (img_tensor - ai_tensor).abs().mean().item()
+    warped_tensor = img_tensor
+
+    # While the AI paints the next frame, keep the camera moving through the
+    # current one. At the end of the wait the picture has moved by exactly
+    # move(), which is what the next AI frame was painted from, so they line up.
+    smooth = dpg.get_value("smooth_cb") and not dpg.get_value("bypass_ai_cb")
+    if smooth:
+        # Dissolve from the previous picture, moved to where it lines up.
+        dissolve_from = aligned_tensor
+        current_tensor = ai_tensor
+        aligned_tensor = move(ai_tensor, fade=False)
+        # The kaleidoscope folds the whole picture, so part of a fold is
+        # meaningless. Only dissolve then.
+        glide = scene_on or viz_config['kaleido_mode'] == 'Off'
+        _ready = torch.cuda.Event()
+        _ready.record()
+        _draw_stream.wait_event(_ready)
+        _wait_expected = min(0.25, motion_dt)
+        _wait_started = _next_draw = time.perf_counter()
+
+    def draw_between():
+        global _next_draw
+        now = time.perf_counter()
+        if not smooth or now < _next_draw:
+            time.sleep(0.0005)
+            return
+        _next_draw = max(_next_draw + 1.0 / SMOOTH_FPS, now)
+        part = min(1.0, (now - _wait_started) / max(_wait_expected, 1e-3))
+        with torch.cuda.stream(_draw_stream):
+            picture = current_tensor
+            if part < BLEND_PART and dissolve_from is not None:
+                picture = torch.lerp(dissolve_from, picture, part / BLEND_PART)
+            show(move(picture, fade=False, part=part) if glide else picture, overlay)
 
     if dpg.get_value("bypass_ai_cb"):
         ai_tensor = img_tensor
-        ai_diff = 0.0
     else:
         strength = dpg.get_value("strength_sl")
         delta    = dpg.get_value("delta_sl")
@@ -1252,7 +1373,9 @@ while dpg.is_dearpygui_running():
                 anchor = move(anchor, fade=False)
             if (anchor is None or anchor_embeds is not state["embeds"]
                     or _now - anchor_t > REFRESH_INTERVAL_S):
-                fresh = ai.refresh_step(state["embeds"], state["neg_embeds"], neg_strength)
+                fresh = run_parts(
+                    ai.refresh_parts(state["embeds"], state["neg_embeds"], neg_strength), draw_between,
+                )
                 if fresh is not None:
                     anchor, anchor_embeds, anchor_t = fresh, state["embeds"], _now
             # Don't pull toward the previous prompt while the new one is painted.
@@ -1266,61 +1389,23 @@ while dpg.is_dearpygui_running():
         if any(scale > 0 for _, _, scale in controls):
             hint = shapes.light(img_tensor, shape_mask, shape_glow) if shape_on else img_tensor
 
-        ai_tensor = ai.step(
+        painted = run_parts(ai.step_parts(
             img_tensor, state["embeds"], strength, delta,
             neg_embeds=state["neg_embeds"], neg_strength=neg_strength,
             detail=dpg.get_value("detail_cb"),
             hint=hint,
-        )
-        ai_diff = (ai_tensor - img_tensor).abs().mean().item()
-
-    # Apply color decoration to the DISPLAY path only — ai_tensor stays raw
-    # so the recursive feedback loop doesn't compound a brightness boost
-    # (which would saturate to white in a few frames).
-    display_tensor = adjust_color(
-        ai_tensor,
-        brightness=dpg.get_value("brightness_sl"),
-        contrast=dpg.get_value("contrast_sl"),
-        saturation=dpg.get_value("saturation_sl"),
-        gamma=dpg.get_value("gamma_sl"),
-    )
-
-    if shape_mask is not None and dpg.get_value("shape_preview_cb"):
-        display_tensor = shape_mask.expand(1, 3, -1, -1)
-
-    if scene_depth is not None and dpg.get_value("scene_preview_cb"):
-        display_tensor = scenes.control_image(scene_depth)
-
-    # Single GPU→CPU copy per frame for the UI texture (always at native res).
-    ai_rgba[:, :, :3] = display_tensor[0].permute(1, 2, 0).float().cpu().numpy()
-    dpg.set_value("ai_tex", ai_rgba.ravel())
-
-    # Downstream consumers (recorder, fullscreen) want the upscaled frame
-    # when the upscaler is on, the color-adjusted native frame otherwise.
-    # The DPG preview always stays at native res — no point spending GPU on
-    # a higher-res preview that just gets squashed back into the UI thumbnail.
-    needs_output_frame = recorder.is_recording or fullscreen.is_open()
-    output_rgb = None
-    if needs_output_frame:
-        if upscaler.enabled and upscaler.is_loaded():
-            # Upscale the color-adjusted frame so the projected output reflects
-            # the slider state, not the raw (often dim) AI output.
-            upscaled = upscaler.upscale(display_tensor)
-            output_rgb = (
-                upscaled[0].permute(1, 2, 0).float().cpu().numpy() * 255.0
-            ).clip(0, 255).astype(np.uint8)
+        ), draw_between)
+        if painted is img_tensor:
+            # The AI is busy loading a model. Hold the last picture: moving it
+            # without repainting would smear it to nothing within a second.
+            smooth = False
         else:
-            output_rgb = (ai_rgba[:, :, :3] * 255.0).clip(0, 255).astype(np.uint8)
+            ai_tensor = painted
 
-    if recorder.is_recording and output_rgb is not None:
-        recorder.write_frame(output_rgb)
-
-    if fullscreen.is_open() and output_rgb is not None:
-        fullscreen.update(output_rgb)
-    
-    _render_started = time.perf_counter()
-    dpg.render_dearpygui_frame()
-    _render_started = None
+    # With smooth motion the new frame dissolves in during the next wait.
+    if not smooth:
+        aligned_tensor = None
+        show(ai_tensor, overlay)
     _spare = 1.0 / MAX_FPS - (time.perf_counter() - _now)
     if _spare > 0:
         time.sleep(_spare)
@@ -1335,13 +1420,16 @@ while dpg.is_dearpygui_running():
     if fps_frames >= 30:
         now = time.time()
         fps = fps_frames / max(now - fps_t0, 1e-6)
+        shown_fps = _shown_frames / max(now - fps_t0, 1e-6)
+        _shown_frames = 0
+        ai_diff = (warped_tensor - ai_tensor).abs().mean().item()
         b, m, h = bands
         zoom_live = dpg.get_value("zoom_base_sl") - (b * 0.25 * dpg.get_value("zoom_sens_sl"))
         rot_live  = dpg.get_value("rot_base_sl")  + (m * 0.15 * dpg.get_value("rot_sens_sl"))
         line = (
-            f"{fps:.1f} fps | bass {b:.2f} mid {m:.2f} hi {h:.2f} "
+            f"{fps:.1f} fps | shown {shown_fps:.0f} | bass {b:.2f} mid {m:.2f} hi {h:.2f} "
             f"| zoom {zoom_live:.3f} rot {rot_live:+.3f} "
-            f"| warp_diff {warp_diff:.4f} ai_diff {ai_diff:.4f}"
+            f"| ai_diff {ai_diff:.4f}"
         )
         dpg.set_viewport_title(line)
         print(line, flush=True)

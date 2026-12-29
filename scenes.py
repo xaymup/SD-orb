@@ -133,6 +133,33 @@ class Scenes:
         return valley * hills + 0.18 * _noise(x * 2.0, z * 2.0) + ripple
 
     @staticmethod
+    def matte(mask, older=None):
+        """Soft cut-out around a shape, a little wider than the shape itself
+        because the AI paints clothes and hair outside it."""
+        if older is not None:
+            mask = torch.maximum(mask, older)
+        small = F.max_pool2d(F.max_pool2d(mask.float(), 8), 5, stride=1, padding=2)
+        small = F.avg_pool2d(small, 3, stride=1, padding=1, count_include_pad=False)
+        return F.interpolate(small, size=mask.shape[-2:], mode="bilinear", align_corners=False)
+
+    @staticmethod
+    def fill_behind(image, matte):
+        """Paint over what the matte covers with colours from around it, so the
+        scenery can move without dragging pieces of the shape along."""
+        keep = 1.0 - matte
+        levels = [(image.float() * keep, keep)]
+        while levels[-1][1].shape[-1] > 4:
+            levels.append(tuple(F.avg_pool2d(t, 2) for t in levels[-1]))
+        color, weight = levels[-1]
+        filled = color / weight.clamp(min=1e-3)
+        for color, weight in reversed(levels[:-1]):
+            coarse = F.interpolate(filled, size=color.shape[-2:], mode="bilinear", align_corners=False)
+            # Where a level saw enough of the real picture, use that.
+            sure = (weight * 2.0).clamp(0, 1)
+            filled = torch.lerp(coarse, color / weight.clamp(min=1e-3), sure)
+        return torch.lerp(filled, image.float(), keep).to(image.dtype)
+
+    @staticmethod
     def control_image(inverse_depth, shape_mask=None):
         """Scene → ControlNet input. A shape is added as an object standing
         close to the camera, so the AI builds it into the scene."""
