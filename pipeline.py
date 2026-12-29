@@ -12,6 +12,22 @@ from diffusers import (
 )
 
 
+# Otherwise diffusers downloads this file every time it opens a checkpoint.
+SD15_CONFIG = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "configs", "v1-inference.yaml",
+)
+
+
+def _local_first(load, *args, **kwargs):
+    """Use the files on disk, going online only if some are missing, so that
+    starting up or switching models can't hang on a bad connection."""
+    try:
+        return load(*args, local_files_only=True, **kwargs)
+    except Exception as e:
+        print(f"Not all files are on disk, trying online ({type(e).__name__})")
+        return load(*args, local_files_only=False, **kwargs)
+
+
 class StableTRT10Engine:
     def __init__(self, path, latent_h=64, latent_w=64, embed_dim=768):
         self.embed_dim = embed_dim
@@ -90,6 +106,9 @@ class StableTRT10Engine:
 RESIDUAL_NAMES = [f"down_{i}" for i in range(12)] + ["mid"]
 
 
+CONTROL_MIN_TIMESTEP = 600  # of 999/759/499/259
+
+
 class ControlEngines:
     """ControlNet plus a UNet that accepts its output (see control_builder.py).
 
@@ -166,8 +185,9 @@ class AIPipeline:
         self.latent_w = width // 8
 
         print("Loading Stable Diffusion Pipeline...")
-        self.pipe = StableDiffusionPipeline.from_single_file(
-            model_path,
+        self.pipe = _local_first(
+            StableDiffusionPipeline.from_single_file, model_path,
+            original_config_file=SD15_CONFIG,
             torch_dtype=torch.float16,
             safety_checker=None,
             load_safety_checker=False,  # else the 1.2 GB checker is fetched
@@ -194,8 +214,8 @@ class AIPipeline:
         # finetune was trained against, so it works for every engine in the
         # model bank.
         print("Loading canonical SD 1.5 VAE (sd-vae-ft-mse)...")
-        self.vae = AutoencoderKL.from_pretrained(
-            "stabilityai/sd-vae-ft-mse",
+        self.vae = _local_first(
+            AutoencoderKL.from_pretrained, "stabilityai/sd-vae-ft-mse",
             torch_dtype=torch.float16,
         ).to("cuda")
 
@@ -205,8 +225,8 @@ class AIPipeline:
         self.fast_vae = False
         self.tiny_vae = None
         try:
-            self.tiny_vae = AutoencoderTiny.from_pretrained(
-                "madebyollin/taesd", torch_dtype=torch.float16,
+            self.tiny_vae = _local_first(
+                AutoencoderTiny.from_pretrained, "madebyollin/taesd", torch_dtype=torch.float16,
             ).to("cuda")
         except Exception as e:
             print(f"Fast VAE unavailable, using full VAE only: {e}")
@@ -245,7 +265,10 @@ class AIPipeline:
         bakes the delta into the weights and is then unloaded so the next LoRA
         loads cleanly. Order and scales must match what builder.py used or the
         text encoder won't match the compiled engine."""
-        pipe.load_lora_weights("latent-consistency/lcm-lora-sdv1-5")
+        _local_first(
+            pipe.load_lora_weights, "latent-consistency/lcm-lora-sdv1-5",
+            weight_name="pytorch_lora_weights.safetensors",
+        )
         pipe.fuse_lora()
         pipe.unload_lora_weights()
         for lora_path, scale in loras:
@@ -277,8 +300,9 @@ class AIPipeline:
                         " + " + ", ".join(f"{p}@{s}" for p, s in loras) if loras else ""
                     )
                     print(f"Loading text encoder for {label}…")
-                    tmp_pipe = StableDiffusionPipeline.from_single_file(
-                        checkpoint_path,
+                    tmp_pipe = _local_first(
+                        StableDiffusionPipeline.from_single_file, checkpoint_path,
+                        original_config_file=SD15_CONFIG,
                         torch_dtype=torch.float16,
                         safety_checker=None,
                         load_safety_checker=False,
@@ -352,7 +376,11 @@ class AIPipeline:
         """One UNet pass: noised latents at timestep t → predicted clean latents."""
         scheduler = self.pipe.scheduler
         model_input = scheduler.scale_model_input(noised_latents, t)
-        if self._control is not None and self.control_image is not None:
+        # The shape only steers the noisy early passes, which decide the layout.
+        # Later passes use the plain model: controlled all the way through, it
+        # flattens subjects into white cut-outs.
+        steer = t >= CONTROL_MIN_TIMESTEP
+        if steer and self._control is not None and self.control_image is not None:
             model_output = self._control(
                 model_input, t.unsqueeze(0), embeds, self.control_image, self.control_scale,
             )
@@ -405,7 +433,7 @@ class AIPipeline:
             self._swap_lock.release()
 
     def step(self, input_image, embeds, strength, delta,
-             neg_embeds=None, neg_strength=0.0, detail=False):
+             neg_embeds=None, neg_strength=0.0, detail=False, hint=None):
         """
         input_image: (1, 3, H, W) float16 CUDA tensor in [0, 1].
         Returns:     (1, 3, H, W) float16 CUDA tensor in [0, 1].
@@ -418,6 +446,11 @@ class AIPipeline:
         is weaker than CFG but it's free.
 
         detail adds a second UNet pass at a lower noise level: sharper, slower.
+
+        hint is an optional image for the AI to start from instead of
+        input_image. It never reaches the output directly. It also starts one
+        noise level higher, with an extra pass, so the AI rebuilds the picture
+        around the ControlNet shape rather than tinting what is already there.
         """
         # If a swap is in flight, bypass UNet for this frame — the engine
         # and text encoder are momentarily inconsistent.
@@ -427,7 +460,7 @@ class AIPipeline:
             if self.unet_engine.context is None:
                 return input_image
             with torch.no_grad():
-                x = input_image * 2.0 - 1.0
+                x = (input_image if hint is None else hint) * 2.0 - 1.0
                 fast = self.fast_vae and self.tiny_vae is not None
                 init_latents = self._encode(x, fast)
 
@@ -435,7 +468,8 @@ class AIPipeline:
                 effective_embeds = self._apply_negative(embeds, neg_embeds, neg_strength)
                 timesteps = self.pipe.scheduler.timesteps
                 x0_pred = init_latents
-                for t in timesteps[2:4] if detail else timesteps[2:3]:
+                first = 2 if hint is None else 1
+                for t in timesteps[first:4 if detail else 3]:
                     noised_latents = self.pipe.scheduler.add_noise(
                         x0_pred, self.shared_noise, t.unsqueeze(0),
                     )

@@ -96,8 +96,8 @@ The viewport title shows live FPS, audio bands, the actual zoom/rot being applie
 | AI | **Fast decoder (TAESD)** | Swaps the full VAE for a tiny one. 2–4× the framerate, slightly different look. Switches live. |
 | AI | **Render size** | 384 or 512. Applies after a restart and needs engines built at that size. |
 | AI | **Bypass AI** | Skip the diffusion step entirely — useful for tuning the warp in isolation |
-| Shapes | **Paint onto a shape** | The AI paints the prompt onto a music-driven shape: blobs, spectrum ring, bars, a dancer, or your logo/text. ~33 fps at 512. |
-| Shapes | **Strength / Glow / Size / React** | Glow 0 hides the shape in the scenery, higher makes it stand out. React is how hard it moves with the music. |
+| Shapes | **Paint onto a shape** | The AI paints the prompt onto a music-driven shape: blobs, spectrum ring, bars, a dancer, or your logo/text. Uses an extra AI pass: ~24 fps at 512, ~19 with Detail. |
+| Shapes | **Strength / Glow / Size / React** | Glow hints to the AI how bright the shape should be: 0 blends it into the scenery, higher makes it stand out. Lower Strength (~1.2) lets the prompt win over the shape. React is how hard it moves with the music. |
 | Feedback Engine | **Zoom Base / React** | Constant zoom + bass-driven zoom-in pulse |
 | Feedback Engine | **Rotate Base / React** | Constant rotation + mids-driven rotation |
 | Feedback Engine | **Audio Smooth** | Release time of the envelope follower |

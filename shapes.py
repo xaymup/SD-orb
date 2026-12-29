@@ -78,21 +78,20 @@ class Shapes:
     @staticmethod
     def control_image(mask, glow):
         """Mask → ControlNet input. The model reads grey as "no opinion" and
-        black as "dark here", so low glow leaves the surroundings free and the
-        shape hides in the scenery; from 0.25 up it's a light on a dark stage."""
-        background = 0.5 * (1.0 - min(1.0, glow / 0.25))
+        black as "dark here". Glow darkens the surroundings, but never to
+        black: that wipes out the scenery and leaves a bare silhouette."""
+        background = 0.5 - 0.35 * min(1.0, glow / 0.6)
         return (background + (1.0 - background) * mask).expand(1, 3, -1, -1)
 
     @staticmethod
-    def light(image, mask, glow, step=1.0):
-        """Pull the frame's brightness toward the shape before the AI repaints
-        it. Applied every frame, so the lit side settles around 0.6 rather than
-        blowing out to white. step is the frame time relative to 33 fps."""
+    def light(image, mask, glow):
+        """Pull the frame's brightness toward the shape. Only the AI sees the
+        result, as the image it starts from; it is never shown directly."""
         if glow <= 0.0:
             return image
         lit = 0.14 + 0.77 * image  # mostly scaling, so colours survive
         dim = 0.35 * image
-        return torch.lerp(image, torch.lerp(dim, lit, mask), 1.0 - (1.0 - min(glow, 0.95)) ** step)
+        return torch.lerp(image, torch.lerp(dim, lit, mask), min(0.45 * glow, 1.0))
 
     def _edge(self, sdf):
         """Signed distance (negative inside) → antialiased 0..1 mask."""

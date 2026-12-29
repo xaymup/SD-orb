@@ -1,7 +1,9 @@
+import ctypes
 import faulthandler
 import json
 import os
 import sys
+import threading
 import time
 import traceback
 import torch
@@ -481,9 +483,10 @@ with dpg.window(label="113.RECURSIVE AI — Modular RV6", tag="main_window", wid
                     _, loras, style = resolve_engine(name)
                     lines = []
                     if loras:
-                        lines.append("LoRAs: " + ", ".join(f"{os.path.basename(p).replace('.safetensors','')}@{s}" for p, s in loras))
+                        lines.append("Style LoRAs: " + ", ".join(f"{os.path.basename(p).replace('.safetensors','')}@{s}" for p, s in loras))
                     else:
-                        lines.append("LoRAs: (none)")
+                        lines.append("Style LoRAs: (none)")
+                    lines.append("LCM: built in")  # builder.py fuses it into every engine
                     if style:
                         lines.append("Style: " + style)
                     return "\n".join(lines)
@@ -616,8 +619,8 @@ with dpg.window(label="113.RECURSIVE AI — Modular RV6", tag="main_window", wid
                         dpg.add_text("", tag="shape_status", color=(200, 160, 80), wrap=px(320))
                         dpg.add_combo(items=list(SHAPE_MODES), default_value=SHAPE_MODES[0],
                                       label="Shape", tag="shape_mode_combo", width=px(-80))
-                        dpg.add_slider_float(label="Strength", tag="shape_strength_sl", min_value=0.0, max_value=2.0, default_value=1.0)
-                        dpg.add_slider_float(label="Glow",     tag="shape_glow_sl",     min_value=0.0, max_value=0.6, default_value=0.25)
+                        dpg.add_slider_float(label="Strength", tag="shape_strength_sl", min_value=0.0, max_value=2.0, default_value=2.0)
+                        dpg.add_slider_float(label="Glow",     tag="shape_glow_sl",     min_value=0.0, max_value=0.6, default_value=0.35)
                         dpg.add_slider_float(label="Size",     tag="shape_size_sl",     min_value=0.3, max_value=1.6, default_value=1.0)
                         dpg.add_slider_float(label="React",    tag="shape_react_sl",    min_value=0.0, max_value=2.0, default_value=1.0)
                         dpg.add_checkbox(label="Dark shape on light", tag="shape_invert_cb", default_value=False)
@@ -944,6 +947,9 @@ with dpg.window(label="113.RECURSIVE AI — Modular RV6", tag="main_window", wid
 dpg.create_viewport(title="113.Recursive AI VJ — RV6", width=px(400) + DISPLAY_W, height=DISPLAY_H + px(230))
 dpg.setup_dearpygui()
 dpg.show_viewport()
+# A hidden window's vsync can be throttled to ~1 fps by the desktop, which would
+# drag the fullscreen output and recordings down with it. The loop caps itself.
+dpg.set_viewport_vsync(False)
 # Pin the main window to the viewport so DPG doesn't render its own
 # title bar + frame inside the OS window (the "window in a window" look).
 dpg.set_primary_window("main_window", True)
@@ -1064,6 +1070,30 @@ def _debug_excepthook(exc_type, exc_value, tb):
     sys.stderr.flush()
 sys.excepthook = _debug_excepthook
 
+MAX_FPS = 120.0
+
+# DearPyGui sometimes blocks in glfwWaitEvents() (it does so when it thinks the
+# window is minimised) and stays there until the desktop sends an event, which
+# freezes everything. Post an empty event whenever a render call takes too long.
+_render_started = None
+
+
+def _wake_stuck_window():
+    try:
+        import dearpygui._dearpygui as native
+        post_event = ctypes.CDLL(native.__file__).glfwPostEmptyEvent
+    except (ImportError, OSError, AttributeError) as e:
+        print(f"[ui] can't guard against window stalls: {e}")
+        return
+    while True:
+        time.sleep(0.004)
+        started = _render_started
+        if started is not None and time.perf_counter() - started > 0.008:
+            post_event()
+
+
+threading.Thread(target=_wake_stuck_window, daemon=True).start()
+
 _last_frame_t = time.perf_counter()
 anchor = None          # latest fresh image, warped along with the feedback
 anchor_embeds = None   # prompt it was painted for
@@ -1154,15 +1184,13 @@ while dpg.is_dearpygui_running():
         else:
             anchor = None
 
-        if shape_on:
-            img_tensor = shapes.light(
-                img_tensor, shape_mask, shape_glow, motion_step * 33.0 / MOTION_REF_FPS,
-            )
+        hint = shapes.light(img_tensor, shape_mask, shape_glow) if ai.control_image is not None else None
 
         ai_tensor = ai.step(
             img_tensor, state["embeds"], strength, delta,
             neg_embeds=state["neg_embeds"], neg_strength=neg_strength,
             detail=dpg.get_value("detail_cb"),
+            hint=hint,
         )
         ai_diff = (ai_tensor - img_tensor).abs().mean().item()
 
@@ -1207,7 +1235,12 @@ while dpg.is_dearpygui_running():
     if fullscreen.is_open() and output_rgb is not None:
         fullscreen.update(output_rgb)
     
+    _render_started = time.perf_counter()
     dpg.render_dearpygui_frame()
+    _render_started = None
+    _spare = 1.0 / MAX_FPS - (time.perf_counter() - _now)
+    if _spare > 0:
+        time.sleep(_spare)
 
     # Cheap (<1 ms JSON dump of a small dict) but no need to do it every
     # frame — once every 10 s caps disk wear and still bounds crash loss.
@@ -1270,10 +1303,15 @@ while dpg.is_dearpygui_running():
                 dpg.set_value("midi_event", midi.last_event)
 
 settings_io.save(_collect_settings())
-dpg.destroy_context()
+if recorder.is_recording:
+    recorder.stop()
 audio.close()
 dreamer.shutdown()
 midi.close()
 fullscreen.close()
-if recorder.is_recording:
-    recorder.stop()
+# Not dpg.destroy_context(): it holds the GIL while joining DearPyGui's callback
+# thread, so quitting during a model load deadlocks. A normal interpreter exit
+# can hit the same thing. Everything is saved and closed, so just leave.
+sys.stdout.flush()
+sys.stderr.flush()
+os._exit(0)
