@@ -60,13 +60,27 @@ python builder.py <model_name> --size 512   # 512×512, saved as <model_name>-51
 - `<model_name>` looks up `models/<model_name>.safetensors` and writes `engines/<model_name>/unet.engine`.
 - Run with no argument to build the legacy default (`realisticVisionV60B1_v51HyperVAE`).
 
-### 6. (Optional) Shape engines
-The **Shapes** tab needs a ControlNet. Put `config.json` and `diffusion_pytorch_model.safetensors` from [QR Code Monster v2](https://huggingface.co/monster-labs/control_v1p_sd15_qrcode_monster/tree/main/v2) in `models/controlnet/qrcode_monster_v2/`, then add it to engines you've already built:
+### 6. (Optional) Shape and scene engines
+The **Shapes** and **Scene** tabs use ControlNets. Put `config.json` and the weights, named `diffusion_pytorch_model.safetensors`, in these folders. You only need the ones you want:
+
+| Folder | Used for | Download |
+|---|---|---|
+| `models/controlnet/qrcode_monster_v2/` | Shapes, logo/text | [QR Code Monster v2](https://huggingface.co/monster-labs/control_v1p_sd15_qrcode_monster/tree/main/v2) |
+| `models/controlnet/depth/` | 3D scenes | [ControlNet 1.1 depth](https://huggingface.co/lllyasviel/control_v11f1p_sd15_depth/tree/main) (the `fp16` file) |
+| `models/controlnet/openpose/` | Pose dancer | [ControlNet 1.1 openpose](https://huggingface.co/lllyasviel/control_v11p_sd15_openpose/tree/main) (the `fp16` file) |
+
+Then add them to engines you've already built. Run it again after adding another ControlNet; it only builds what's missing:
 ```bash
 python control_builder.py <engine_name>     # e.g. realisticvision-512
 ```
 
-### 7. (Optional) Start Ollama for Deep Dream
+### 7. (Optional) Quality decoder engine
+Makes the full-quality picture (**Fast decoder** off) about 2.5x faster to decode. Needed once per render size, for all models:
+```bash
+python vae_builder.py 512
+```
+
+### 8. (Optional) Start Ollama for Deep Dream
 ```bash
 ollama serve &
 ollama pull llama3.1:8b
@@ -93,11 +107,12 @@ The viewport title shows live FPS, audio bands, the actual zoom/rot being applie
 | AI | **Temporal Smooth** | Image-space blend with previous output frame |
 | AI | **Scene Refresh** | Every ~2 s a fresh image of the prompt is painted and faintly mixed in, so the subject doesn't dissolve into streaks. 0 = off, try 0.12. |
 | AI | **Detail** | Second UNet pass per frame: sharper, but ~27 instead of ~39 fps at 512. |
-| AI | **Fast decoder (TAESD)** | Swaps the full VAE for a tiny one. 2–4× the framerate, slightly different look. Switches live. |
+| AI | **Fast decoder** | Swaps the full VAE for a tiny one. 2–4× the framerate, slightly different look. Switches live. |
 | AI | **Render size** | 384 or 512. Applies after a restart and needs engines built at that size. |
 | AI | **Bypass AI** | Skip the diffusion step entirely — useful for tuning the warp in isolation |
-| Shapes | **Paint onto a shape** | The AI paints the prompt onto a music-driven shape: blobs, spectrum ring, bars, a dancer, or your logo/text. Uses an extra AI pass: ~24 fps at 512, ~19 with Detail. |
+| Shapes | **Paint onto a shape** | The AI paints the prompt onto a music-driven shape: blobs, spectrum ring, bars, a dancer, a realistic pose dancer, or your logo/text. Uses an extra AI pass: ~24 fps at 512, ~19 with Detail. |
 | Shapes | **Strength / Glow / Size / React** | Glow hints to the AI how bright the shape should be: 0 blends it into the scenery, higher makes it stand out. Lower Strength (~1.2) lets the prompt win over the shape. React is how hard it moves with the music. |
+| Scene | **Fly through a 3D scene** | Tunnel, corridor, city street or landscape. The camera follows the Zoom and Rotate sliders, so the bass drives it. ~23 fps at 512, ~19 with a pose dancer in it. Kaleidoscope is off while a scene is on. |
 | Feedback Engine | **Zoom Base / React** | Constant zoom + bass-driven zoom-in pulse |
 | Feedback Engine | **Rotate Base / React** | Constant rotation + mids-driven rotation |
 | Feedback Engine | **Audio Smooth** | Release time of the envelope follower |
@@ -145,7 +160,7 @@ Many other SD 1.5 finetunes work the same way (AbsoluteReality, EpicRealism, Cyb
 
 End-to-end on an RTX 4080:
 
-| Render size | Full VAE | Fast decoder (TAESD) |
+| Render size | Full VAE | Fast decoder |
 |---|---|---|
 | 384×384 | ~20 fps | ~40–60 fps |
 | 512×512 | ~11 fps | ~41 fps |
@@ -168,7 +183,9 @@ pipeline.py        SD1.5 + LCM TRT pipeline (image-space strength/temporal blend
 visualizer.py      Polar warp + decay, all on GPU via F.grid_sample
 audio_analyzer.py  Threaded capture: FFT bands, spectrum and beat detection
 shapes.py          Music-driven shapes that guide the ControlNet
-control_builder.py Builds the ControlNet engines for the Shapes tab
+scenes.py          3D scenes, drawn as depth for the ControlNet
+control_builder.py Builds the ControlNet engines for the Shapes and Scene tabs
+vae_builder.py     Builds the full-quality decoder engine
 dreamer.py         Background Ollama client for evolving dream prompts + keyword steering
 recorder.py        NVENC video + PulseAudio capture, async mux on stop
 midi.py            mido-based MIDI input with learn mode and JSON-persisted mappings

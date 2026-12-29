@@ -1,4 +1,4 @@
-"""Build the TensorRT engines behind the Logo feature (ControlNet).
+"""Build the TensorRT engines behind the Shapes and Scene tabs (ControlNet).
 
     python control_builder.py realisticvision-512 dreamshaper8-512
 
@@ -6,12 +6,16 @@ For each engine already built with builder.py this adds a second UNet,
 engines/<name>/unet_control.engine, that also accepts ControlNet residuals.
 The base, LoRAs and size come from the engine's manifest so both UNets match.
 
-The ControlNet itself doesn't depend on the checkpoint, so it's built once per
-size as engines/_control/<size>/controlnet.engine.
+The ControlNets don't depend on the checkpoint or on that UNet, so each is
+built once per size into engines/_control/<size>/. Any whose model is on disk
+gets built. Each folder needs config.json and diffusion_pytorch_model.safetensors:
 
-Needs the model in models/controlnet/qrcode_monster_v2/ (config.json and
-diffusion_pytorch_model.safetensors) from
-https://huggingface.co/monster-labs/control_v1p_sd15_qrcode_monster/tree/main/v2
+  models/controlnet/qrcode_monster_v2/  shapes, logo/text
+    https://huggingface.co/monster-labs/control_v1p_sd15_qrcode_monster/tree/main/v2
+  models/controlnet/depth/              3D scenes
+    https://huggingface.co/lllyasviel/control_v11f1p_sd15_depth
+  models/controlnet/openpose/           pose dancer
+    https://huggingface.co/lllyasviel/control_v11p_sd15_openpose
 """
 
 import argparse
@@ -31,7 +35,12 @@ from polygraphy.backend.trt import (
     save_engine,
 )
 
-CONTROLNET_DIR = "models/controlnet/qrcode_monster_v2"
+# kind: (model folder, engine file)
+CONTROLNETS = {
+    "shape": ("models/controlnet/qrcode_monster_v2", "controlnet.engine"),
+    "depth": ("models/controlnet/depth", "depth.engine"),
+    "pose": ("models/controlnet/openpose", "pose.engine"),
+}
 # SD 1.5 UNet: 12 skip connections plus the middle block.
 RESIDUAL_NAMES = [f"down_{i}" for i in range(12)] + ["mid"]
 
@@ -102,13 +111,21 @@ def common_inputs(size):
     )
 
 
-def build_controlnet(size):
-    out = f"engines/_control/{size}/controlnet.engine"
+def available_controlnets():
+    return [
+        kind for kind, (folder, _) in CONTROLNETS.items()
+        if os.path.isfile(f"{folder}/diffusion_pytorch_model.safetensors")
+    ]
+
+
+def build_controlnet(kind, size):
+    folder, filename = CONTROLNETS[kind]
+    out = f"engines/_control/{size}/{filename}"
     if os.path.exists(out):
         print(f"✓ {out} (already built)")
         return
-    print(f"Building ControlNet at {size}x{size}...")
-    net = ControlNetModel.from_pretrained(CONTROLNET_DIR, torch_dtype=torch.float16).to("cuda").eval()
+    print(f"Building {kind} ControlNet at {size}x{size}...")
+    net = ControlNetModel.from_pretrained(folder, torch_dtype=torch.float16).to("cuda").eval()
     image = torch.rand(1, 3, size, size, device="cuda", dtype=torch.float16)
     scale = torch.ones(1, device="cuda", dtype=torch.float16)
     build(
@@ -129,12 +146,17 @@ def residual_shapes(size):
     )
 
 
-def build_unet(name):
+def build_unet(name, force=False):
     with open(f"engines/{name}/manifest.json") as f:
         manifest = json.load(f)
     size = manifest.get("size", 384)
-    build_controlnet(size)
+    for kind in available_controlnets():
+        build_controlnet(kind, size)
+        free()
     out = f"engines/{name}/unet_control.engine"
+    if os.path.exists(out) and not force:
+        print(f"✓ {out} (already built, --force to rebuild)")
+        return
     print(f"Building controlled UNet for {name}...")
     pipe = StableDiffusionPipeline.from_single_file(
         f"models/{manifest['base']}.safetensors", torch_dtype=torch.float16,
@@ -163,14 +185,15 @@ def build_unet(name):
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Build ControlNet engines for the Logo feature.")
+    parser = argparse.ArgumentParser(description="Build ControlNet engines for the Shapes and Scene tabs.")
     parser.add_argument("engines", nargs="+", help="Engine names under engines/, e.g. realisticvision-512")
+    parser.add_argument("--force", action="store_true", help="Rebuild the UNets even if they exist")
     args = parser.parse_args()
-    if not os.path.isfile(f"{CONTROLNET_DIR}/diffusion_pytorch_model.safetensors"):
-        sys.exit(f"ERROR: ControlNet model not found in {CONTROLNET_DIR}/. See the top of this file.")
+    if not available_controlnets():
+        sys.exit("ERROR: no ControlNet models found in models/controlnet/. See the top of this file.")
     for name in args.engines:
         if not os.path.isfile(f"engines/{name}/manifest.json"):
             sys.exit(f"ERROR: engines/{name} not found. Build it with builder.py first.")
     for name in args.engines:
-        build_unet(name)
+        build_unet(name, args.force)
         free()

@@ -1,6 +1,7 @@
 import ctypes
 import faulthandler
 import json
+import math
 import os
 import sys
 import threading
@@ -22,7 +23,8 @@ from recorder import Recorder
 from midi import MidiController
 from fullscreen import FullscreenOutput
 from upscaler import Upscaler
-from shapes import MODES as SHAPE_MODES, Shapes
+from scenes import MODES as SCENE_MODES, NEAR as SCENE_NEAR, HORIZON as SCENE_HORIZON, ROLLS as SCENE_ROLLS, ZOOM_DISTANCE, Scenes
+from shapes import MODES as SHAPE_MODES, POSE_MODE, Shapes
 
 # ---------------------------------------------------------------------------
 # CONFIGURATION
@@ -165,6 +167,7 @@ print("Initializing 113.Milkdrop AI Orchestrator...")
 audio = AudioAnalyzer()
 viz = Visualizer(WIDTH, HEIGHT)
 shapes = Shapes(WIDTH)
+scenes = Scenes(WIDTH)
 ai = AIPipeline(MODEL_PATH, ENGINE_PATH, width=WIDTH, height=HEIGHT, loras=STARTUP_LORAS)
 dreamer = Dreamer()
 dreamer.set_style(STARTUP_STYLE)
@@ -230,10 +233,15 @@ MIDI_CONTROLS = [
     ("refresh_sl",      "Scene Refresh",    "slider",   0.0,  0.5),
     ("shape_cb",        "Shape On/Off",     "checkbox", 0,    1),
     ("next_shape",      "Next Shape",       "button",   0,    1),
+    ("next_scene",      "Next Scene",       "button",   0,    1),
     ("shape_strength_sl", "Shape Strength", "slider",   0.0,  2.0),
     ("shape_glow_sl",   "Shape Glow",       "slider",   0.0,  0.6),
     ("shape_size_sl",   "Shape Size",       "slider",   0.3,  1.6),
     ("shape_react_sl",  "Shape React",      "slider",   0.0,  2.0),
+    ("scene_cb",        "Scene On/Off",     "checkbox", 0,    1),
+    ("scene_strength_sl", "Scene Strength", "slider",   0.0,  2.0),
+    ("scene_speed_sl",  "Scene Speed",      "slider",   0.0,  3.0),
+    ("scene_react_sl",  "Scene React",      "slider",   0.0,  2.0),
     ("deep_dream_cb",   "Deep Dream",       "checkbox", 0,    1),
     ("record_audio_cb", "Record Audio",     "checkbox", 0,    1),
     ("next_prompt",     "→ Next Prompt",    "button",   0,    1),
@@ -393,7 +401,7 @@ def apply_midi_updates():
             state["switch_interval"] = float(value)
         elif tag == "dream_temp_sl":
             dreamer.set_temperature(float(value))
-        elif tag == "shape_cb":
+        elif tag in ("shape_cb", "scene_cb"):
             _load_shape_engines(dpg.get_value("sd_model_combo"))
 
 # ---------------------------------------------------------------------------
@@ -492,34 +500,52 @@ with dpg.window(label="113.RECURSIVE AI — Modular RV6", tag="main_window", wid
                     return "\n".join(lines)
 
                 def _load_shape_engines(engine_name):
-                    """Match the shape engines to the active model, or drop them
-                    when shapes are off. Never raises: shapes are optional."""
-                    if not dpg.does_item_exist("shape_cb"):
+                    """Load the ControlNets the Shapes and Scene tabs need for the
+                    active model, or drop them when both are off. Never raises:
+                    these are optional."""
+                    if not dpg.does_item_exist("scene_cb"):
                         return
-                    if not dpg.get_value("shape_cb"):
+                    # tag of the status line: ControlNet that tab needs
+                    wanted = {}
+                    if dpg.get_value("shape_cb"):
+                        pose = dpg.get_value("shape_mode_combo") == POSE_MODE
+                        wanted["shape_status"] = "pose" if pose else "shape"
+                    if dpg.get_value("scene_cb"):
+                        wanted["scene_status"] = "depth"
+                    for tag in ("shape_status", "scene_status"):
+                        dpg.set_value(tag, "loading…" if tag in wanted else "")
+                    if not wanted:
                         ai.unload_control()
-                        dpg.set_value("shape_status", "")
                         return
-                    dpg.set_value("shape_status", "loading…")
                     try:
-                        ai.load_control(os.path.dirname(_engine_paths[engine_name]))
-                        dpg.set_value("shape_status", "")
+                        ai.load_control(os.path.dirname(_engine_paths[engine_name]), tuple(wanted.values()))
+                        message = ""
                     except FileNotFoundError:
                         ai.unload_control()
-                        dpg.set_value(
-                            "shape_status",
-                            f"not built for this model. Run: python control_builder.py {engine_name}",
-                        )
+                        message = f"not built for this model. Run: python control_builder.py {engine_name}"
                     except Exception as e:
                         ai.unload_control()
-                        dpg.set_value("shape_status", f"load failed: {e}")
+                        message = f"load failed: {e}"
+                    for tag in wanted:
+                        dpg.set_value(tag, message)
+
+                def _reload_controls():
+                    _load_shape_engines(dpg.get_value("sd_model_combo"))
 
                 def _next_shape():
                     cur = dpg.get_value("shape_mode_combo")
                     i = SHAPE_MODES.index(cur) if cur in SHAPE_MODES else -1
                     dpg.set_value("shape_mode_combo", SHAPE_MODES[(i + 1) % len(SHAPE_MODES)])
+                    _reload_controls()  # the pose dancer uses its own ControlNet
 
                 midi_actions["next_shape"] = _next_shape
+
+                def _next_scene():
+                    cur = dpg.get_value("scene_mode_combo")
+                    i = SCENE_MODES.index(cur) if cur in SCENE_MODES else -1
+                    dpg.set_value("scene_mode_combo", SCENE_MODES[(i + 1) % len(SCENE_MODES)])
+
+                midi_actions["next_scene"] = _next_scene
 
                 def _swap_sd_model(s, a):
                     path = _engine_paths.get(a)
@@ -580,7 +606,7 @@ with dpg.window(label="113.RECURSIVE AI — Modular RV6", tag="main_window", wid
                 dpg.add_slider_float(label="Scene Refresh",   tag="refresh_sl",  min_value=0.0, max_value=0.5,  default_value=0.0)
                 dpg.add_checkbox(label="Detail (2 passes, slower)", tag="detail_cb", default_value=False)
                 dpg.add_checkbox(label="Bypass AI (raw warp feedback)", tag="bypass_ai_cb", default_value=False)
-                dpg.add_checkbox(label="Fast decoder (TAESD)", tag="fast_vae_cb", default_value=False)
+                dpg.add_checkbox(label="Fast decoder (softer faces and textures)", tag="fast_vae_cb", default_value=False)
                 dpg.add_combo(
                     items=[str(s) for s in RENDER_SIZES], default_value=str(RENDER_SIZE),
                     label="Render size", tag="render_size_combo", width=px(-120),
@@ -618,7 +644,8 @@ with dpg.window(label="113.RECURSIVE AI — Modular RV6", tag="main_window", wid
                         )
                         dpg.add_text("", tag="shape_status", color=(200, 160, 80), wrap=px(320))
                         dpg.add_combo(items=list(SHAPE_MODES), default_value=SHAPE_MODES[0],
-                                      label="Shape", tag="shape_mode_combo", width=px(-80))
+                                      label="Shape", tag="shape_mode_combo", width=px(-80),
+                                      callback=lambda: _reload_controls())
                         dpg.add_slider_float(label="Strength", tag="shape_strength_sl", min_value=0.0, max_value=2.0, default_value=2.0)
                         dpg.add_slider_float(label="Glow",     tag="shape_glow_sl",     min_value=0.0, max_value=0.6, default_value=0.35)
                         dpg.add_slider_float(label="Size",     tag="shape_size_sl",     min_value=0.3, max_value=1.6, default_value=1.0)
@@ -637,6 +664,25 @@ with dpg.window(label="113.RECURSIVE AI — Modular RV6", tag="main_window", wid
                         dpg.add_input_text(label="Image", tag="shape_image_in", hint="optional, replaces text", width=px(-80))
                         dpg.add_button(label="Choose image...", width=-1,
                                        callback=lambda: dpg.show_item("shape_file_dialog"))
+
+                    # ------------------------------------------------- Scene
+                    with dpg.tab(label="Scene"):
+                        dpg.add_checkbox(
+                            label="Fly through a 3D scene", tag="scene_cb", default_value=False,
+                            callback=lambda: _reload_controls(),
+                        )
+                        dpg.add_text("", tag="scene_status", color=(200, 160, 80), wrap=px(320))
+                        dpg.add_combo(items=list(SCENE_MODES), default_value=SCENE_MODES[0],
+                                      label="Scene", tag="scene_mode_combo", width=px(-80))
+                        dpg.add_slider_float(label="Strength", tag="scene_strength_sl", min_value=0.0, max_value=2.0, default_value=0.7)
+                        dpg.add_slider_float(label="Speed",    tag="scene_speed_sl",    min_value=0.0, max_value=3.0, default_value=1.0)
+                        dpg.add_slider_float(label="React",    tag="scene_react_sl",    min_value=0.0, max_value=2.0, default_value=1.0)
+                        dpg.add_checkbox(label="Show depth only", tag="scene_preview_cb", default_value=False)
+                        dpg.add_text(
+                            "The camera follows the Zoom and Rotate sliders. "
+                            "Combine it with the Shapes tab to put a shape in the scene.",
+                            color=(150, 150, 150), wrap=px(320),
+                        )
 
                     # -------------------------------------------------- Look
                     with dpg.tab(label="Look"):
@@ -969,6 +1015,7 @@ _PERSISTED_WIDGETS = (
     "detail_cb", "refresh_sl",
     "shape_cb", "shape_mode_combo", "shape_strength_sl", "shape_size_sl", "shape_glow_sl",
     "shape_react_sl", "shape_invert_cb", "shape_text_in", "shape_image_in",
+    "scene_cb", "scene_mode_combo", "scene_strength_sl", "scene_speed_sl", "scene_react_sl",
     "brightness_sl", "contrast_sl", "saturation_sl", "gamma_sl",
     "deep_dream_cb", "dream_cpu_cb", "dream_model_cb", "dream_temp_sl",
     "dream_keywords_in", "record_audio_cb", "audio_source_combo",
@@ -1002,7 +1049,7 @@ _saved_engine = _SAVED.get("sd_model_combo")
 if _saved_engine and _saved_engine in _engine_paths and _saved_engine != STARTUP_ENGINE_NAME:
     dpg.set_value("sd_model_combo", _saved_engine)
     _swap_sd_model(None, _saved_engine)
-if dpg.get_value("shape_cb") and not ai.control_ready:
+if (dpg.get_value("shape_cb") or dpg.get_value("scene_cb")) and not ai.control_ready:
     _load_shape_engines(dpg.get_value("sd_model_combo"))
 dpg.set_value("prompt_in", state["current_p"])
 update_embeds(state["current_p"])
@@ -1147,15 +1194,46 @@ while dpg.is_dearpygui_running():
             image_path=dpg.get_value("shape_image_in"),
             invert=dpg.get_value("shape_invert_cb"),
         )
-    ai.control_scale = dpg.get_value("shape_strength_sl")
     shape_on = shape_mask is not None and dpg.get_value("shape_cb")
     shape_glow = dpg.get_value("shape_glow_sl")
-    ai.control_image = (
-        shapes.control_image(shape_mask, shape_glow)
-        if shape_on and ai.control_scale > 0 else None
-    )
 
-    img_tensor = viz.apply_feedback(ai_tensor, bands, viz_config, motion_step)
+    scene_depth = None
+    scene_on = dpg.get_value("scene_cb")
+    if scene_on or dpg.get_value("scene_preview_cb"):
+        # The camera flies as fast as the 2D zoom would have pulled the picture.
+        zoom, roll = viz.motion(bands, viz_config, motion_step)
+        advance = -math.log(zoom) * ZOOM_DISTANCE * dpg.get_value("scene_speed_sl")
+        scene_mode = dpg.get_value("scene_mode_combo")
+        if scene_mode not in SCENE_ROLLS:
+            roll = 0.0
+        scene_depth = scenes.render(
+            scene_mode, bands, audio.get_beat(), advance, roll, dpg.get_value("scene_react_sl"),
+        )
+
+    controls = []
+    if scene_on:
+        controls.append(("depth", scenes.control_image(scene_depth, shape_mask if shape_on else None), dpg.get_value("scene_strength_sl")))
+    if shape_on:
+        shape_strength = dpg.get_value("shape_strength_sl")
+        if dpg.get_value("shape_mode_combo") == POSE_MODE:
+            controls.append(("pose", shapes.pose_image, 0.5 * shape_strength))
+        else:
+            controls.append(("shape", shapes.control_image(shape_mask, shape_glow), shape_strength))
+    ai.controls = controls
+
+    def move(image, fade=True):
+        """One frame of camera motion: through the 3D scene, or the 2D zoom."""
+        if scene_on:
+            inverse = scene_depth / SCENE_NEAR
+            if shape_on:
+                inverse = inverse * (1.0 - shape_mask)  # the shape doesn't fly past
+            return viz.fly(
+                image, inverse, advance, roll,
+                SCENE_HORIZON.get(scene_mode, 0.0), bands[2], motion_step, fade,
+            )
+        return viz.apply_feedback(image, bands, viz_config, motion_step, fade=fade)
+
+    img_tensor = move(ai_tensor)
     warp_diff = (img_tensor - ai_tensor).abs().mean().item()
 
     if dpg.get_value("bypass_ai_cb"):
@@ -1171,7 +1249,7 @@ while dpg.is_dearpygui_running():
         refresh = dpg.get_value("refresh_sl")
         if refresh > 0.0:
             if anchor is not None:
-                anchor = viz.apply_feedback(anchor, bands, viz_config, motion_step, fade=False)
+                anchor = move(anchor, fade=False)
             if (anchor is None or anchor_embeds is not state["embeds"]
                     or _now - anchor_t > REFRESH_INTERVAL_S):
                 fresh = ai.refresh_step(state["embeds"], state["neg_embeds"], neg_strength)
@@ -1184,7 +1262,9 @@ while dpg.is_dearpygui_running():
         else:
             anchor = None
 
-        hint = shapes.light(img_tensor, shape_mask, shape_glow) if ai.control_image is not None else None
+        hint = None
+        if any(scale > 0 for _, _, scale in controls):
+            hint = shapes.light(img_tensor, shape_mask, shape_glow) if shape_on else img_tensor
 
         ai_tensor = ai.step(
             img_tensor, state["embeds"], strength, delta,
@@ -1207,6 +1287,9 @@ while dpg.is_dearpygui_running():
 
     if shape_mask is not None and dpg.get_value("shape_preview_cb"):
         display_tensor = shape_mask.expand(1, 3, -1, -1)
+
+    if scene_depth is not None and dpg.get_value("scene_preview_cb"):
+        display_tensor = scenes.control_image(scene_depth)
 
     # Single GPU→CPU copy per frame for the UI texture (always at native res).
     ai_rgba[:, :, :3] = display_tensor[0].permute(1, 2, 0).float().cpu().numpy()

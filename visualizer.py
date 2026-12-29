@@ -1,3 +1,5 @@
+import math
+
 import torch
 import torch.nn.functional as F
 
@@ -15,10 +17,36 @@ class Visualizer:
         )
         X_NORM = (X / (width  / 2)) - 1.0
         Y_NORM = (Y / (height / 2)) - 1.0
+        self.X, self.Y = X_NORM, Y_NORM
         self.R   = torch.sqrt(X_NORM ** 2 + Y_NORM ** 2)
         self.ANG = torch.atan2(Y_NORM, X_NORM)
 
         self._angle_accumulator = 0.0
+
+    def motion(self, bands, config, step=1.0):
+        """(zoom factor, rotation) that apply_feedback uses for this frame."""
+        zoom = config['zoom_base'] - (bands[0] * 0.25 * config['zoom_sens'])
+        rot = config['rot_base'] + (bands[1] * 0.15 * config['rot_sens'])
+        return max(zoom, 1e-3) ** step, rot * step
+
+    def fly(self, input_tensor, inverse_depth, advance, roll, horizon, highs, step=1.0, fade=True):
+        """Feedback for a 3D scene: move each pixel as the camera flying
+        forward would, near things fast and far things slowly, so the picture
+        stays attached to the scene instead of sliding over it.
+
+        inverse_depth is 1 / distance, shape (1, 1, H, W)."""
+        shrink = 1.0 / (1.0 + advance * inverse_depth[0, 0].float()).clamp(min=0.2)
+        x = self.X * shrink
+        y = (self.Y - horizon) * shrink + horizon
+        c, s = math.cos(roll), math.sin(roll)
+        grid = torch.stack((x * c - y * s, x * s + y * c), dim=-1)
+        warped = F.grid_sample(
+            input_tensor, grid.unsqueeze(0).to(input_tensor.dtype),
+            mode='bilinear', padding_mode='reflection', align_corners=False,
+        )
+        if fade:
+            warped = warped * (0.92 + (highs * 0.06)) ** step
+        return warped.clamp(0.0, 1.0)
 
     def apply_feedback(self, input_tensor, bands, config, step=1.0, fade=True):
         """
@@ -32,11 +60,7 @@ class Visualizer:
         # Strong enough that default sliders punch through AI re-centering.
         # The UNet tries to redraw the prompt looking "correct" each frame, so
         # the geometric pull has to outpace that to be perceptible.
-        zoom = config['zoom_base'] - (bass * 0.25 * config['zoom_sens'])
-        rot  = config['rot_base']  + (mids * 0.15 * config['rot_sens'])
-
-        zoom = max(zoom, 1e-3) ** step
-        rot  = rot * step
+        zoom, rot = self.motion(bands, config, step)
 
         new_r   = self.R * zoom
         new_ang = self.ANG + rot
